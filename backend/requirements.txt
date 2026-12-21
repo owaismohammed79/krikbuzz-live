@@ -1,0 +1,14 @@
+fastapi
+uvicorn[standard]
+sqlalchemy[asyncio]
+asyncpg
+pydantic-settings
+pydantic[email]
+python-jose[cryptography]
+argon2-cffi
+redis
+httpx
+pytest
+pytest-asyncio
+websockets
+aiosqlite
