@@ -1,0 +1,65 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  body {
+    @apply bg-charcoal-900 text-slate-100 antialiased;
+  }
+
+  :focus-visible {
+    @apply outline outline-2 outline-offset-2 outline-emerald-400;
+  }
+}
+
+@layer components {
+  .heading-5 {
+    @apply text-2xl font-semibold leading-8;
+  }
+
+  .heading-6 {
+    @apply text-xl font-semibold leading-7;
+  }
+
+  .title-2 {
+    @apply text-lg font-medium leading-7;
+  }
+
+  .title-3 {
+    @apply text-base font-medium leading-6;
+  }
+
+  .title-4 {
+    @apply text-sm font-medium leading-5;
+  }
+
+  .body-3 {
+    @apply text-base font-normal leading-6;
+  }
+
+  .body-6 {
+    @apply text-sm font-normal leading-5;
+  }
+
+  .button-md {
+    @apply text-base font-semibold leading-6;
+  }
+
+  .button-sm {
+    @apply text-sm font-semibold leading-5;
+  }
+
+  .caption-4 {
+    @apply text-xs font-medium leading-4;
+  }
+
+  .caption-5 {
+    @apply text-xs font-normal leading-4;
+  }
+}
