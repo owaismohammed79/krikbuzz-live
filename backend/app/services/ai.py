@@ -25,10 +25,9 @@ GEMINI_URL_TEMPLATE = (
 )
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-# Free-tier models only. Nothing here can generate a billable request.
-GEMINI_MODELS = ("gemini-2.5-flash-lite", "gemma-3-27b-it")
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-helium")
 GROQ_MODELS = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b")
+GROQ_ASK_MODELS = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b")
 OPENROUTER_MODELS = (
     "meta-llama/llama-3.3-70b-instruct:free",
     "google/gemma-3-27b-it:free",
@@ -36,8 +35,23 @@ OPENROUTER_MODELS = (
 
 # Default rotation: Gemini AI Studio Free -> Groq Free -> OpenRouter ":free".
 PROVIDER_ORDER = ("gemini", "groq", "openrouter")
-# Chat moderation is latency sensitive and cheap, so Groq free tier leads.
+# Task-based hybrid routing: pick the strongest free-tier provider/model per workload.
 MODERATION_PROVIDER_ORDER = ("groq", "gemini", "openrouter")
+ASK_PROVIDER_ORDER = ("groq", "gemini", "openrouter")
+
+TASK_PROVIDER_ORDER: dict[str, tuple[str, ...]] = {
+    "commentary": ("gemini", "groq", "openrouter"),
+    "moderation": MODERATION_PROVIDER_ORDER,
+    "ask_intent": ASK_PROVIDER_ORDER,
+    "ask_general": ASK_PROVIDER_ORDER,
+}
+
+TASK_MODEL_OVERRIDES: dict[tuple[str, str], tuple[str, ...]] = {
+    ("ask_intent", "groq"): GROQ_ASK_MODELS,
+    ("ask_general", "groq"): GROQ_ASK_MODELS,
+    ("moderation", "groq"): ("openai/gpt-oss-20b",),
+    ("moderation", "gemini"): ("gemini-2.5-flash-lite",),
+}
 
 TIMEOUT_COMMENTARY = 5.0
 TIMEOUT_MODERATION = 4.0
@@ -453,6 +467,7 @@ class AIService:
         self,
         name: str,
         *,
+        purpose: str = "general",
         system: str,
         user: str,
         timeout: float,
@@ -465,11 +480,11 @@ class AIService:
         caller moves to the next provider without wasting latency.
         """
         if name == "gemini":
-            models: tuple[str, ...] = GEMINI_MODELS
+            models: tuple[str, ...] = TASK_MODEL_OVERRIDES.get((purpose, "gemini"), GEMINI_MODELS)
         elif name == "groq":
-            models = GROQ_MODELS
+            models = TASK_MODEL_OVERRIDES.get((purpose, "groq"), GROQ_MODELS)
         elif name == "openrouter":
-            models = OPENROUTER_MODELS
+            models = TASK_MODEL_OVERRIDES.get((purpose, "openrouter"), OPENROUTER_MODELS)
         else:
             return None
 
@@ -532,7 +547,7 @@ class AIService:
         provider only while budget remains), so a stalled quota can never delay
         the live match.
         """
-        order = provider_order or PROVIDER_ORDER
+        order = provider_order or TASK_PROVIDER_ORDER.get(purpose, PROVIDER_ORDER)
         candidates = self.configured_providers(order)
         if not candidates:
             return None
@@ -550,6 +565,7 @@ class AIService:
                 try:
                     text = await self._call_provider(
                         name,
+                        purpose=purpose,
                         system=system,
                         user=user,
                         timeout=remaining,
