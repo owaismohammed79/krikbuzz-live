@@ -35,14 +35,16 @@ ROSTERS: dict[str, dict[str, list[str]]] = {
         ],
     },
     "Australia": {
+        # Genuine top-order first: bowlers (Starc, Hazlewood, Zampa) must never
+        # open the batting just because of roster order.
         "batters": [
             "Travis Head",
             "David Warner",
-            "Steve Smith",
             "Mitchell Marsh",
+            "Steve Smith",
             "Glenn Maxwell",
             "Marcus Stoinis",
-            "Tim David",
+            "Josh Inglis",
             "Pat Cummins",
             "Mitchell Starc",
             "Adam Zampa",

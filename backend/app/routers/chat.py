@@ -16,9 +16,13 @@ from app.db import get_db
 from app.models import ChatMessage, Match, User
 from app.services.ai import ai_service
 from app.services.pubsub import pubsub_manager
-from app.services.ratelimit import check_chat_rate_limit
+from app.services.ratelimit import CHAT_LIMIT, CHAT_WINDOW_SECONDS, check_chat_rate_limit
 
 router = APIRouter(prefix="/api/matches", tags=["chat"])
+
+RATE_LIMIT_DETAIL = (
+    f"Rate limit exceeded: max {CHAT_LIMIT} messages per {int(CHAT_WINDOW_SECONDS)} seconds"
+)
 
 
 class ChatRequest(BaseModel):
@@ -61,12 +65,14 @@ async def post_chat(
             detail="Chat text must be between 1 and 500 characters",
         )
 
+    # Enforce the per-user sliding window BEFORE moderation or persistence, so a
+    # rejected message can never be stored or broadcast.
     allowed, retry_after = await check_chat_rate_limit(match_id, user.id)
     if not allowed:
         retry_header = str(max(1, math.ceil(retry_after)))
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many chat messages",
+            detail=RATE_LIMIT_DETAIL,
             headers={"Retry-After": retry_header},
         )
 

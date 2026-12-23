@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from collections import defaultdict, deque
 from typing import Optional
 
 from app.db import get_redis
+
+logger = logging.getLogger(__name__)
 
 CHAT_LIMIT = 5
 CHAT_WINDOW_SECONDS = 10.0
@@ -62,7 +65,19 @@ async def _memory_check(key: str, limit: int, window: float) -> tuple[bool, floa
         return True, 0.0
 
 
+def _as_text(value: object) -> str:
+    """Normalise a Redis reply element (``bytes`` or ``str``) to ``str``."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
 async def _redis_check(redis, key: str, limit: int, window: float) -> tuple[bool, float]:
+    """Run the Lua sliding window and normalise the heterogeneous reply.
+
+    Redis returns Lua multi-bulk replies as ``bytes`` (decode_responses=False)
+    or ``str`` (decode_responses=True), so both must be handled.
+    """
     global _script, _script_client_id
     now = time.time()
     member = f"{now:.6f}:{uuid.uuid4().hex}"
@@ -71,9 +86,20 @@ async def _redis_check(redis, key: str, limit: int, window: float) -> tuple[bool
         _script = redis.register_script(_LUA_SLIDING_WINDOW)
         _script_client_id = client_id
     result = await _script(keys=[key], args=[now, window, limit, member])
-    allowed = int(result[0]) == 1
-    retry_after = float(result[1]) if len(result) > 1 else 0.0
-    return allowed, retry_after
+    if not isinstance(result, (list, tuple)) or not result:
+        logger.warning(
+            "Chat rate limiter got an unexpected Redis Lua reply (%r); failing open to the memory limiter",
+            result,
+        )
+        raise ValueError(f"unexpected rate-limit reply: {result!r}")
+    allowed = int(_as_text(result[0])) == 1
+    retry_after = 0.0
+    if len(result) > 1:
+        try:
+            retry_after = float(_as_text(result[1]))
+        except (TypeError, ValueError):
+            retry_after = 0.0
+    return allowed, max(0.0, retry_after)
 
 
 async def check_chat_rate_limit(
@@ -88,12 +114,15 @@ async def check_chat_rate_limit(
     redis = None
     try:
         redis = await get_redis()
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 — Redis is an optional fast path
+        logger.warning("Chat rate limiter could not reach Redis: %s", exc)
         redis = None
 
     if redis is not None:
         try:
             return await _redis_check(redis, key, limit, window)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 — never drop the limit on a Redis error
+            logger.warning(
+                "Chat rate limiter Redis error for %s (falling back to in-memory): %s", key, exc
+            )
     return await _memory_check(key, limit, window)
