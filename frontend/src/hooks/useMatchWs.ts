@@ -1,11 +1,18 @@
 import { useEffect, useRef } from "react";
 import { getBalls, getMatches } from "../api/client";
 import { loadSnapshot } from "../offline/storage";
-import { useMatchStore } from "../stores/matchStore";
+import { catchUpSince, useMatchStore } from "../stores/matchStore";
 import type { BallEvent, ChatMessage, LeaderboardEntry, WsMessage } from "../types";
 
 const BACKOFF_MS = [500, 1000, 2000, 5000];
+const CATCH_UP_DEBOUNCE_MS = 400;
+const CATCH_UP_MAX_ATTEMPTS = 4;
 
+/**
+ * Same-origin WebSocket URL. In dev, Vite proxies `/ws` to the API; in Docker,
+ * nginx proxies it. Never hardcode `localhost` — a phone on the LAN must hit
+ * the host it actually loaded the page from.
+ */
 function wsUrl(matchId: string, since: number): string {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${protocol}//${window.location.host}/ws?matchId=${encodeURIComponent(matchId)}&since=${since}`;
@@ -29,6 +36,8 @@ export function useMatchWs(matchId: string): void {
   const attemptRef = useRef(0);
   const socketRef = useRef<WebSocket | null>(null);
   const timerRef = useRef<number | null>(null);
+  const catchUpTimerRef = useRef<number | null>(null);
+  const catchUpAttemptsRef = useRef(0);
   const closedRef = useRef(false);
 
   useEffect(() => {
@@ -43,6 +52,13 @@ export function useMatchWs(matchId: string): void {
       }
     };
 
+    const clearCatchUpTimer = () => {
+      if (catchUpTimerRef.current !== null) {
+        window.clearTimeout(catchUpTimerRef.current);
+        catchUpTimerRef.current = null;
+      }
+    };
+
     const closeSocket = () => {
       if (socketRef.current) {
         socketRef.current.onopen = null;
@@ -52,6 +68,47 @@ export function useMatchWs(matchId: string): void {
         socketRef.current.close();
         socketRef.current = null;
       }
+    };
+
+    /**
+     * Background gap repair. Asks the REST snapshot endpoint for everything
+     * after the first hole in the local feed so a dropped frame can never leave
+     * the scoreboard permanently stale.
+     */
+    const runCatchUp = async () => {
+      if (closedRef.current) return;
+      const current = store();
+      const since = catchUpSince(current.balls, current.lastSeq) ?? current.lastSeq;
+      current.setSyncing(true);
+      try {
+        const snapshot = await getBalls(matchId, Math.max(0, since));
+        if (closedRef.current) return;
+        store().applyCatchUp({
+          balls: snapshot.balls ?? [],
+          lastSeq: snapshot.last_seq ?? snapshot.scoreboard?.last_seq ?? 0,
+          scoreboard: snapshot.scoreboard ?? null,
+          predictionWindow: snapshot.prediction_window ?? null,
+        });
+        if (!store().isSyncing) {
+          catchUpAttemptsRef.current = 0;
+        }
+      } catch {
+        /* keep the flag up; the next scheduled pass retries */
+      }
+    };
+
+    const scheduleCatchUp = (immediate = false) => {
+      if (closedRef.current) return;
+      if (catchUpAttemptsRef.current >= CATCH_UP_MAX_ATTEMPTS) return;
+      clearCatchUpTimer();
+      const delay = immediate ? 0 : CATCH_UP_DEBOUNCE_MS * 2 ** catchUpAttemptsRef.current;
+      catchUpTimerRef.current = window.setTimeout(() => {
+        catchUpTimerRef.current = null;
+        catchUpAttemptsRef.current += 1;
+        void runCatchUp().then(() => {
+          if (store().isSyncing) scheduleCatchUp();
+        });
+      }, delay);
     };
 
     const scheduleReconnect = () => {
@@ -74,7 +131,19 @@ export function useMatchWs(matchId: string): void {
       if (!message || typeof message !== "object" || !("type" in message)) return;
 
       if (message.type === "ball") {
-        store().applyBall(message as BallEvent);
+        const ball = message as BallEvent & { type: "ball" };
+        const before = store();
+        const wasNewest = ball.seq >= before.lastSeq;
+        const hadGap = before.lastSeq > 0 && ball.seq > before.lastSeq + 1;
+        store().applyBall(ball);
+        const after = store();
+        // Live tail is contiguous again -> the catch-up repair worked.
+        if (wasNewest && !hadGap && !after.isSyncing) {
+          catchUpAttemptsRef.current = 0;
+        }
+        if (hadGap || after.isSyncing) {
+          scheduleCatchUp();
+        }
         return;
       }
       if (message.type === "commentary") {
@@ -112,7 +181,11 @@ export function useMatchWs(matchId: string): void {
 
       socket.onopen = () => {
         attemptRef.current = 0;
+        catchUpAttemptsRef.current = 0;
         store().setConnectionStatus("live");
+        // Reconnect catch-up: the replay covers `since`, this closes any hole
+        // left by frames dropped before the socket died.
+        if (since > 0) scheduleCatchUp(true);
       };
 
       socket.onmessage = handleMessage;
@@ -132,6 +205,7 @@ export function useMatchWs(matchId: string): void {
 
     const hydrate = async () => {
       store().setConnectionStatus(navigator.onLine ? "reconnecting" : "offline");
+      store().setSyncing(navigator.onLine);
       try {
         const [snapshot, matches] = await Promise.all([
           getBalls(matchId, 0),
@@ -145,6 +219,7 @@ export function useMatchWs(matchId: string): void {
           lastSeq: snapshot.last_seq ?? snapshot.scoreboard?.last_seq ?? 0,
           fromCache: false,
         });
+        catchUpAttemptsRef.current = 0;
       } catch {
         const cached = await loadSnapshot(matchId).catch(() => null);
         if (cached) {
@@ -166,6 +241,7 @@ export function useMatchWs(matchId: string): void {
             fromCache: !navigator.onLine,
           });
         }
+        store().setSyncing(false);
         if (!navigator.onLine) {
           store().setConnectionStatus("offline");
         }
@@ -178,7 +254,9 @@ export function useMatchWs(matchId: string): void {
 
     const onOnline = () => {
       attemptRef.current = 0;
+      catchUpAttemptsRef.current = 0;
       store().setConnectionStatus("reconnecting");
+      store().setSyncing(true);
       clearTimer();
       closeSocket();
       connect();
@@ -186,7 +264,9 @@ export function useMatchWs(matchId: string): void {
 
     const onOffline = () => {
       clearTimer();
+      clearCatchUpTimer();
       closeSocket();
+      store().setSyncing(false);
       store().setConnectionStatus("offline");
     };
 
@@ -197,6 +277,7 @@ export function useMatchWs(matchId: string): void {
     return () => {
       closedRef.current = true;
       clearTimer();
+      clearCatchUpTimer();
       closeSocket();
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);

@@ -13,16 +13,34 @@ const USER_KEY = "krikbuzz_user";
 
 export class ApiError extends Error {
   status: number;
-  retryAfter: string | null;
+  /** Seconds to wait before retrying, parsed from `Retry-After` (null if absent). */
+  retryAfter: number | null;
   detail: string;
 
-  constructor(status: number, detail: string, retryAfter: string | null = null) {
+  constructor(status: number, detail: string, retryAfter: number | null = null) {
     super(detail);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
     this.retryAfter = retryAfter;
   }
+}
+
+/**
+ * `Retry-After` is either a delta-seconds value ("7") or an HTTP-date. Normalize
+ * both into whole seconds so the UI can drive a countdown.
+ */
+export function parseRetryAfter(header: string | null): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds)) return Math.max(0, Math.ceil(seconds));
+  const date = Date.parse(trimmed);
+  if (!Number.isNaN(date)) {
+    return Math.max(0, Math.ceil((date - Date.now()) / 1000));
+  }
+  return null;
 }
 
 export function getStoredToken(): string | null {
@@ -79,7 +97,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   const response = await fetch(path, { ...init, headers });
-  const retryAfter = response.headers.get("Retry-After");
+  const retryAfter = parseRetryAfter(response.headers.get("Retry-After"));
 
   if (response.status === 204) {
     return undefined as T;
