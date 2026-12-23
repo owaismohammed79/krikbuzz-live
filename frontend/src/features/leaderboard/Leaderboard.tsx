@@ -18,11 +18,18 @@ export function Leaderboard() {
   }, [query.data, setLeaderboard]);
 
   return (
-    <section aria-labelledby="leaderboard-heading" className="rounded-2xl bg-charcoal-800 p-4">
-      <h2 id="leaderboard-heading" className="heading-6">
-        Leaderboard
-      </h2>
-      <p className="body-6 mt-1 text-slate-400">Exact hits score 10, adjacent buckets score 3.</p>
+    <section
+      aria-labelledby="leaderboard-heading"
+      className="flex flex-col rounded-2xl bg-charcoal-800 p-4 lg:h-full lg:min-h-0"
+    >
+      <div className="shrink-0">
+        <h2 id="leaderboard-heading" className="heading-6">
+          Leaderboard
+        </h2>
+        <p className="body-6 mt-1 text-slate-400">
+          Exact hits score 10, adjacent buckets score 3.
+        </p>
+      </div>
 
       {query.isLoading && entries.length === 0 && (
         <ul className="mt-4 space-y-2" aria-hidden="true">
@@ -45,24 +52,24 @@ export function Leaderboard() {
       )}
 
       {entries.length > 0 && (
-        <ol className="mt-4 space-y-2">
+        <ol className="mt-3 min-h-0 flex-1 space-y-2 overflow-y-auto scrollbar-none">
           {entries.map((entry, index) => (
             <li
               key={entry.user_id}
-              className="flex items-center justify-between gap-3 rounded-xl bg-charcoal-900 px-3 py-3"
+              className="flex items-center justify-between gap-3 rounded-xl bg-charcoal-900 px-3 py-2.5"
             >
-              <div className="flex items-center gap-3">
-                <span className="caption-4 flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-slate-200">
+              <div className="flex min-w-0 items-center gap-3">
+                <span className="caption-4 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-slate-200">
                   {index + 1}
                 </span>
-                <div>
-                  <p className="title-4">{entry.name}</p>
+                <div className="min-w-0">
+                  <p className="title-4 truncate">{entry.name}</p>
                   <p className="caption-5 text-slate-400">
                     {entry.exact_hits} exact · {entry.predictions_count} predictions
                   </p>
                 </div>
               </div>
-              <p className="title-3 tabular-nums text-emerald-300">{entry.points}</p>
+              <p className="title-3 shrink-0 tabular-nums text-emerald-300">{entry.points}</p>
             </li>
           ))}
         </ol>

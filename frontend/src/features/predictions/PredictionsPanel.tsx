@@ -42,9 +42,12 @@ export function PredictionsPanel() {
   const open = Boolean(windowState?.open);
 
   return (
-    <section aria-labelledby="predict-heading" className="rounded-2xl bg-charcoal-800 p-4">
+    <section
+      aria-labelledby="predict-heading"
+      className="rounded-2xl bg-charcoal-800 p-4"
+    >
       <div className="flex items-start justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <h2 id="predict-heading" className="heading-6">
             Predict the over
           </h2>
@@ -55,7 +58,7 @@ export function PredictionsPanel() {
           </p>
         </div>
         <span
-          className={`caption-4 rounded-md px-2 py-1 ${
+          className={`caption-4 shrink-0 rounded-md px-2 py-1 ${
             open ? "bg-emerald-500/20 text-emerald-300" : "bg-slate-700 text-slate-300"
           }`}
         >
@@ -64,12 +67,12 @@ export function PredictionsPanel() {
       </div>
 
       {!user && (
-        <p className="body-6 mt-4 rounded-lg bg-slate-800 px-3 py-2 text-slate-300">
+        <p className="body-6 mt-3 rounded-lg bg-slate-800 px-3 py-2 text-slate-300">
           Sign in to lock a prediction for the next over.
         </p>
       )}
 
-      <div className="mt-4 grid grid-cols-3 gap-2">
+      <div className="mt-3 grid grid-cols-3 gap-2">
         {BUCKETS.map((bucket) => (
           <button
             key={bucket}

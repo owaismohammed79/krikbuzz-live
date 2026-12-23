@@ -49,51 +49,81 @@ export default function App() {
   useMatchWs(match?.id ?? matchId);
 
   return (
-    <div className="min-h-screen bg-charcoal-900 pb-24 lg:pb-8">
-      <header className="border-b border-slate-800 px-4 py-4">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
-          <div>
+    <div className="flex h-[100dvh] flex-col overflow-hidden bg-charcoal-900">
+      <header className="shrink-0 border-b border-slate-800 px-3 py-2.5 lg:px-4">
+        <div className="mx-auto flex w-full max-w-7xl items-center justify-between gap-3">
+          <div className="min-w-0">
             <p className="caption-4 uppercase tracking-wide text-emerald-300">Krikbuzz Live</p>
-            <h1 className="heading-6">{match?.title ?? "Demo Match Centre"}</h1>
-            <p className="body-6 text-slate-400">
+            <h1 className="title-3 truncate lg:heading-6">{match?.title ?? "Demo Match Centre"}</h1>
+            <p className="caption-5 truncate text-slate-400 lg:body-6">
               {match ? `${match.team_a} vs ${match.team_b}` : "Always-on demo channel"}
             </p>
           </div>
-          <AuthModal />
+          <div className="shrink-0">
+            <AuthModal />
+          </div>
         </div>
       </header>
 
       <Scoreboard />
 
-      <main className="mx-auto max-w-6xl px-4 py-4">
-        <div className="hidden gap-4 lg:grid lg:grid-cols-3">
+      {/* Desktop: fixed broadcast dashboard. Mobile: the active tab owns the scroll. */}
+      <main className="mx-auto w-full min-h-0 max-w-7xl flex-1 overflow-hidden px-3 pt-3 lg:grid lg:min-h-0 lg:grid-cols-3 lg:gap-4 lg:overflow-hidden lg:px-4 lg:pb-3">
+        {/* Column 1 — ball-by-ball, scrolls internally. */}
+        <div className="hidden min-h-0 flex-col lg:flex">
           <BallFeed />
-          <div className="space-y-4">
+        </div>
+
+        {/* Column 2 — compact predictions on top, leaderboard takes the rest. */}
+        <div className="hidden min-h-0 flex-col gap-3 lg:flex">
+          <div className="shrink-0">
             <PredictionsPanel />
+          </div>
+          <div className="min-h-0 flex-1">
             <Leaderboard />
           </div>
-          <div className="space-y-4">
+        </div>
+
+        {/* Column 3 — chat fills, Ask the Match stays visible at the bottom. */}
+        <div className="hidden min-h-0 flex-col gap-3 lg:flex">
+          <div className="min-h-0 flex-1">
             <FanChat />
+          </div>
+          <div className="max-h-[38%] shrink-0 overflow-y-auto scrollbar-none">
             <AskMatch />
           </div>
         </div>
 
-        <div className="lg:hidden">
-          {tab === "feed" && <BallFeed />}
+        {/* Mobile — one panel per tab. Chat gets the exact remaining height so
+            its input bar is always visible above the bottom nav. */}
+        <div className="h-full min-h-0 lg:hidden">
+          {tab === "feed" && (
+            <div className="h-full min-h-0 pb-2">
+              <BallFeed />
+            </div>
+          )}
           {tab === "predict" && (
-            <div className="space-y-4">
+            <div className="h-full min-h-0 space-y-3 overflow-y-auto pb-2 scrollbar-none">
               <PredictionsPanel />
               <Leaderboard />
             </div>
           )}
-          {tab === "chat" && <FanChat />}
-          {tab === "ask" && <AskMatch />}
+          {tab === "chat" && (
+            <div className="h-full min-h-0 pb-2">
+              <FanChat />
+            </div>
+          )}
+          {tab === "ask" && (
+            <div className="h-full min-h-0 overflow-y-auto pb-2 scrollbar-none">
+              <AskMatch />
+            </div>
+          )}
         </div>
       </main>
 
       <nav
         aria-label="Match centre"
-        className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-800 bg-charcoal-900/95 px-2 py-2 backdrop-blur lg:hidden"
+        className="z-40 shrink-0 border-t border-slate-800 bg-charcoal-900/95 px-2 py-2 backdrop-blur lg:hidden"
       >
         <ul className="mx-auto grid max-w-6xl grid-cols-4 gap-1">
           {TABS.map((item) => {
@@ -105,7 +135,7 @@ export default function App() {
                   type="button"
                   onClick={() => setTab(item.id)}
                   aria-current={active ? "page" : undefined}
-                  className={`flex w-full flex-col items-center gap-1 rounded-lg px-2 py-2 ${
+                  className={`flex w-full flex-col items-center gap-1 rounded-lg px-2 py-1.5 ${
                     active ? "bg-slate-800 text-emerald-300" : "text-slate-400"
                   }`}
                 >
