@@ -43,6 +43,9 @@ export default defineConfig({
     }),
   ],
   server: {
+    // `0.0.0.0` so a phone on the same Wi-Fi can reach the dev server.
+    host: "0.0.0.0",
+    port: 5173,
     proxy: {
       "/api": {
         target: "http://localhost:8000",
