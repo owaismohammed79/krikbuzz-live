@@ -16,6 +16,7 @@ from sqlalchemy import select
 from app import db as app_db
 from app.models import Ball, Game, Match, Prediction, User
 from app.services import ai as ai_module
+from app.services import ratelimit as ratelimit_module
 from app.services.cricket_engine import (
     compute_prediction_window,
     compute_scoreboard,
@@ -797,7 +798,7 @@ async def test_answers_are_grounded_in_verified_facts_only() -> None:
     top = await service._answer_from_facts(
         facts, balls, "who is the top scorer?", "who is the top scorer?"
     )
-    assert top == "Rohit Sharma is the top scorer with 10 runs."
+    assert top == "Rohit Sharma is the top scorer with 10 runs off 2 balls (innings 1)."
 
     over = await service._answer_from_facts(
         facts, balls, "how many runs in over 1?", "how many runs in over 1?"
@@ -831,3 +832,325 @@ async def test_ask_service_without_balls_refuses_politely() -> None:
         )
 
     assert answer == ai_module.NO_BALLS_ANSWER
+
+
+# ===========================================================================
+# ai.py — TOP_SCORER / MOST_WICKETS must span every innings of the game
+# ===========================================================================
+def _two_innings_facts(innings2_balls: list[dict] | None = None) -> dict:
+    """Innings 1 has real runs; innings 2 has only the given (usually dot) balls."""
+    innings1 = [
+        ball(seq, runs_off_bat=2, striker="Rohit Sharma", over_num=1, ball_in_over=seq)
+        for seq in range(1, 19)  # 36 runs off 18 balls
+    ]
+    innings2 = innings2_balls or [
+        ball(
+            19,
+            innings=2,
+            over_num=1,
+            ball_in_over=1,
+            runs_off_bat=0,
+            striker="Travis Head",
+            non_striker="David Warner",
+            bowler="Jasprit Bumrah",
+        )
+    ]
+    return _facts_for(innings1 + innings2, innings=2)
+
+
+def test_top_scorer_ignores_empty_innings_two_batters() -> None:
+    """Regression: innings 2 starting must not hide the real innings-1 top scorer."""
+    facts = _two_innings_facts()
+    answer = ai_module.ai_service._answer_top_scorer(facts)
+
+    assert "Rohit Sharma" in answer
+    assert "36 runs off 18 balls" in answer
+    assert "Travis Head" not in answer
+    # A 0-run innings-2 batter must never be reported while runs exist.
+    assert "0 runs" not in answer
+
+
+async def test_best_batter_right_after_innings_two_begins() -> None:
+    """'who is the best batter?' right after a 0-run ball in innings 2."""
+    facts = _two_innings_facts()
+    innings1 = [
+        ball(seq, runs_off_bat=2, striker="Rohit Sharma", over_num=1, ball_in_over=seq)
+        for seq in range(1, 19)
+    ]
+    innings2 = [
+        ball(
+            19,
+            innings=2,
+            over_num=1,
+            ball_in_over=1,
+            runs_off_bat=0,
+            striker="Travis Head",
+            non_striker="David Warner",
+            bowler="Jasprit Bumrah",
+        )
+    ]
+    ball_rows = innings1 + innings2
+    service = ai_module.ai_service
+
+    answer = await service._answer_from_facts(
+        facts, ball_rows, "who is the best batter?", "who is the best batter?"
+    )
+
+    assert answer.startswith("Rohit Sharma is the top scorer with 36 runs off 18 balls")
+    assert "Travis Head" not in answer
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "who is the best batter?",
+        "who is the best batsman?",
+        "who is the highest scorer?",
+        "who is the top batter?",
+    ],
+)
+def test_batter_questions_classify_as_top_scorer(question: str) -> None:
+    facts = _facts_for([ball(1, runs_off_bat=4)])
+    assert ai_module.ai_service.classify_intent_keywords(question, facts)["intent"] == "TOP_SCORER"
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["who is the best bowler?", "who is the top bowler?", "who has the best bowling figures?"],
+)
+def test_bowler_questions_classify_as_most_wickets(question: str) -> None:
+    facts = _facts_for([ball(1, runs_off_bat=4)])
+    assert ai_module.ai_service.classify_intent_keywords(question, facts)["intent"] == "MOST_WICKETS"
+
+
+def test_most_wickets_spans_both_innings() -> None:
+    """A wicket-taker in innings 1 outranks an innings-2 bowler with 0 wickets."""
+    innings1 = [
+        ball(1, runs_off_bat=0, striker="Rohit Sharma", bowler="Mitchell Starc"),
+        ball(
+            2,
+            runs_off_bat=0,
+            striker="Rohit Sharma",
+            bowler="Mitchell Starc",
+            is_wicket=True,
+            wicket_type="bowled",
+            dismissed_batter="Rohit Sharma",
+        ),
+    ]
+    innings2 = [
+        ball(
+            3,
+            innings=2,
+            runs_off_bat=0,
+            striker="Travis Head",
+            non_striker="David Warner",
+            bowler="Jasprit Bumrah",
+        )
+    ]
+    facts = _facts_for(innings1 + innings2, innings=2)
+    answer = ai_module.ai_service._answer_most_wickets(facts)
+
+    assert "Mitchell Starc" in answer
+    assert "1 wicket" in answer
+    assert "Jasprit Bumrah" not in answer
+
+
+def test_top_scorer_tie_is_broken_by_strike_rate() -> None:
+    """Equal runs: the faster-scoring batter is named, the true tie is not faked."""
+    innings1 = [
+        # Rohit: 10 runs off 2 balls (SR 500).
+        ball(1, runs_off_bat=6, striker="Rohit Sharma", ball_in_over=1),
+        ball(2, runs_off_bat=4, striker="Rohit Sharma", ball_in_over=2),
+        # Shubman: 10 runs off 10 balls (SR 100).
+        *[
+            ball(seq, runs_off_bat=1, striker="Shubman Gill", ball_in_over=seq)
+            for seq in range(3, 13)
+        ],
+    ]
+    facts = _facts_for(innings1)
+    answer = ai_module.ai_service._answer_top_scorer(facts)
+
+    assert answer.startswith("Rohit Sharma is the top scorer with 10 runs off 2 balls")
+    assert "tied" not in answer
+
+
+def test_current_innings_scope_is_honoured_when_explicit() -> None:
+    """Only an explicit 'this innings' question scopes to the live innings."""
+    facts = _two_innings_facts()
+    service = ai_module.ai_service
+
+    assert service._is_current_innings_question("who is the top scorer this innings?") is True
+    assert service._is_current_innings_question("who is the top scorer in the current innings?") is True
+    assert service._is_current_innings_question("who is the best batter?") is False
+
+    scoped = service._answer_top_scorer(facts, current_innings_only=True)
+    assert "Rohit Sharma" not in scoped
+    assert "No batter has scored a run yet" in scoped
+
+
+# ===========================================================================
+# cricket_engine.py — batting order sanity
+# ===========================================================================
+def test_australia_top_order_batters_come_before_bowlers() -> None:
+    from app.services.cricket_engine import ROSTERS
+
+    order = ROSTERS["Australia"]["batters"]
+    assert order[:7] == [
+        "Travis Head",
+        "David Warner",
+        "Mitchell Marsh",
+        "Steve Smith",
+        "Glenn Maxwell",
+        "Marcus Stoinis",
+        "Josh Inglis",
+    ]
+    # Specialist bowlers must never open the batting.
+    assert order[0] != "Mitchell Starc"
+    assert order.index("Mitchell Starc") > order.index("Josh Inglis")
+    assert order.index("Josh Hazlewood") > order.index("Josh Inglis")
+
+
+def test_india_top_order_batters_come_before_bowlers() -> None:
+    from app.services.cricket_engine import ROSTERS
+
+    order = ROSTERS["India"]["batters"]
+    assert order[:5] == [
+        "Rohit Sharma",
+        "Shubman Gill",
+        "Virat Kohli",
+        "Suryakumar Yadav",
+        "Rishabh Pant",
+    ]
+    assert order.index("Jasprit Bumrah") > order.index("Ravindra Jadeja")
+    assert order.index("Mohammed Siraj") > order.index("Ravindra Jadeja")
+
+
+def test_innings_two_opens_with_genuine_openers() -> None:
+    """Innings 2 batting crease must start with Head/Warner, not a bowler."""
+    from app.services.cricket_engine import crease_state
+
+    crease = crease_state([], 2, "India", "Australia")
+
+    assert crease["striker"] == "Travis Head"
+    assert crease["non_striker"] == "David Warner"
+
+
+# ===========================================================================
+# ai.py — no deprecated Gemini model may ever be called
+# ===========================================================================
+def test_no_deprecated_gemini_model_in_any_model_list() -> None:
+    from app.services import ai as ai_mod
+
+    assert ai_mod.GEMINI_MODELS == ("gemini-3.5-flash-lite", "gemini-helium")
+
+    deprecated = {"gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5-flash"}
+    for models in ai_mod.TASK_MODEL_OVERRIDES.values():
+        assert not (set(models) & deprecated), models
+    for purpose in ("commentary", "moderation", "ask_intent", "ask_general"):
+        resolved = ai_mod.TASK_MODEL_OVERRIDES.get(
+            (purpose, "gemini"), ai_mod.GEMINI_MODELS
+        )
+        assert resolved == ai_mod.GEMINI_MODELS, (purpose, resolved)
+
+
+# ===========================================================================
+# ratelimit.py — Redis Lua reply normalisation and failure logging
+# ===========================================================================
+class _FakeScript:
+    def __init__(self, reply: object) -> None:
+        self._reply = reply
+
+    async def __call__(self, *, keys, args):  # noqa: ANN001, ANN202
+        if isinstance(self._reply, Exception):
+            raise self._reply
+        return self._reply
+
+
+class _FakeRedis:
+    """Minimal stand-in that returns a canned Lua reply."""
+
+    def __init__(self, reply: object) -> None:
+        self._reply = reply
+
+    def register_script(self, _lua: str):  # noqa: ANN201
+        return _FakeScript(self._reply)
+
+
+@pytest.fixture(autouse=False)
+def _reset_lua_cache():
+    ratelimit_module._script = None
+    ratelimit_module._script_client_id = None
+    yield
+    ratelimit_module._script = None
+    ratelimit_module._script_client_id = None
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        # decode_responses=False -> bytes
+        ([b"1", b"0"], (True, 0.0)),
+        ([b"0", b"4.5"], (False, 4.5)),
+        # decode_responses=True -> str
+        (["1", "0"], (True, 0.0)),
+        (["0", "4.5"], (False, 4.5)),
+        # single-element reply (no retry value)
+        ([b"1"], (True, 0.0)),
+    ],
+)
+async def test_redis_check_handles_str_and_bytes_replies(
+    reply: object, expected: tuple[bool, float], _reset_lua_cache
+) -> None:
+    allowed, retry_after = await ratelimit_module._redis_check(
+        _FakeRedis(reply), "ratelimit:chat:demo:1", 5, 10.0
+    )
+
+    assert (allowed, retry_after) == expected
+
+
+async def test_redis_check_raises_on_garbage_reply(_reset_lua_cache) -> None:
+    with pytest.raises(ValueError):
+        await ratelimit_module._redis_check(_FakeRedis(None), "k", 5, 10.0)
+
+
+async def test_redis_error_falls_back_to_memory_and_logs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, _reset_lua_cache
+) -> None:
+    """A Redis failure must still enforce the limit and emit a warning."""
+
+    async def _broken_redis():
+        return _FakeRedis(RuntimeError("connection reset"))
+
+    monkeypatch.setattr(ratelimit_module, "get_redis", _broken_redis)
+
+    with caplog.at_level("WARNING", logger="app.services.ratelimit"):
+        results = [
+            await ratelimit_module.check_chat_rate_limit("demo", 999) for _ in range(6)
+        ]
+
+    assert [allowed for allowed, _ in results[:5]] == [True] * 5
+    allowed, retry_after = results[5]
+    assert allowed is False
+    assert retry_after > 0
+    assert any("Redis error" in record.message for record in caplog.records)
+
+
+async def test_memory_limiter_allows_five_then_blocks() -> None:
+    ratelimit_module._memory_hits.clear()
+
+    allowed = [
+        (await ratelimit_module.check_chat_rate_limit("demo", 42))[0] for _ in range(5)
+    ]
+    blocked, retry_after = await ratelimit_module.check_chat_rate_limit("demo", 42)
+
+    assert allowed == [True] * 5
+    assert blocked is False
+    assert 0 < retry_after <= 10.0
+
+
+def test_chat_limit_constants_match_spec() -> None:
+    from app.routers.chat import RATE_LIMIT_DETAIL
+
+    assert ratelimit_module.CHAT_LIMIT == 5
+    assert ratelimit_module.CHAT_WINDOW_SECONDS == 10.0
+    assert RATE_LIMIT_DETAIL == "Rate limit exceeded: max 5 messages per 10 seconds"

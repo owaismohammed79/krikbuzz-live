@@ -519,9 +519,47 @@ async def test_chat_rate_limit_blocks_sixth_message_in_window(
     )
 
     assert blocked.status_code == 429
-    assert blocked.json()["detail"] == "Too many chat messages"
+    assert blocked.json()["detail"] == (
+        "Rate limit exceeded: max 5 messages per 10 seconds"
+    )
     retry_after = int(blocked.headers["Retry-After"])
     assert 1 <= retry_after <= 10
+
+
+async def test_chat_rapid_burst_of_seven_never_leaks_rejected_messages(
+    async_client: AsyncClient, fan_token: str
+) -> None:
+    """5 accepted, messages 6 and 7 rejected with Retry-After, nothing leaked."""
+    accepted: list[str] = []
+    for index in range(5):
+        response = await async_client.post(
+            "/api/matches/demo/chat",
+            headers=_auth(fan_token),
+            json={"text": f"Burst {index}"},
+        )
+        assert response.status_code == 200, response.text
+        accepted.append(f"Burst {index}")
+
+    for index in (5, 6):
+        rejected = await async_client.post(
+            "/api/matches/demo/chat",
+            headers=_auth(fan_token),
+            json={"text": f"Rejected {index}"},
+        )
+        assert rejected.status_code == 429, rejected.text
+        assert rejected.json()["detail"] == (
+            "Rate limit exceeded: max 5 messages per 10 seconds"
+        )
+        assert "Retry-After" in rejected.headers
+        assert 1 <= int(rejected.headers["Retry-After"]) <= 10
+
+    history = await async_client.get("/api/matches/demo/chat")
+    assert history.status_code == 200
+    stored = [row["text"] for row in history.json()["messages"]]
+
+    assert stored == accepted
+    assert not any(text.startswith("Rejected") for text in stored)
+    assert len(stored) == 5
 
 
 async def test_chat_rate_limit_is_per_user(
@@ -618,6 +656,41 @@ async def test_ask_top_scorer_uses_verified_batter_card(
     answer = response.json()["answer"]
     assert "Rohit Sharma" in answer
     assert "8 runs" in answer
+
+
+async def test_ask_best_batter_after_innings_two_starts(
+    async_client: AsyncClient, admin_token: str
+) -> None:
+    """Regression: innings 2 opening with a dot must not hide the innings-1 leader."""
+    # Innings 1: Rohit scores 6 + 6 = 12 off 2 balls, then 3 dots finish nothing.
+    await _simulate(
+        async_client, admin_token, runs_off_bat=6, striker="Rohit Sharma"
+    )
+    await _simulate(
+        async_client, admin_token, runs_off_bat=6, striker="Rohit Sharma"
+    )
+    # Complete innings 1 (5 overs = 30 legal balls) so the engine rolls to innings 2.
+    for _ in range(28):
+        await _simulate(async_client, admin_token, runs_off_bat=0)
+
+    snapshot = (await async_client.get("/api/matches")).json()["matches"][0]
+    assert snapshot["scoreboard"]["innings"] == 2
+    assert snapshot["scoreboard"]["runs"] == 0
+
+    # Innings 2 begins with a 0-run ball.
+    first = await _simulate(async_client, admin_token, runs_off_bat=0)
+    assert first["innings"] == 2
+
+    response = await async_client.post(
+        "/api/matches/demo/ask", json={"question": "who is the best batter?"}
+    )
+
+    assert response.status_code == 200
+    answer = response.json()["answer"]
+    assert "Rohit Sharma" in answer
+    assert "12 runs" in answer
+    # The innings-2 openers have 0 runs and must not be reported as the leader.
+    assert "0 runs" not in answer
 
 
 async def test_ask_unsupported_question_is_refused(
