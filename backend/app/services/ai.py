@@ -50,7 +50,10 @@ TASK_MODEL_OVERRIDES: dict[tuple[str, str], tuple[str, ...]] = {
     ("ask_intent", "groq"): GROQ_ASK_MODELS,
     ("ask_general", "groq"): GROQ_ASK_MODELS,
     ("moderation", "groq"): ("openai/gpt-oss-20b",),
-    ("moderation", "gemini"): ("gemini-2.5-flash-lite",),
+    # NOTE: there is deliberately NO ("moderation", "gemini") override. A stale
+    # entry here previously pinned the deprecated "gemini-2.5-flash-lite", which
+    # no longer exists; omitting the key makes every Gemini task fall through to
+    # GEMINI_MODELS so a deprecated model id can never be called.
 }
 
 TIMEOUT_COMMENTARY = 5.0
@@ -841,12 +844,15 @@ class AIService:
         if over_num is not None and re.search(r"\bover\b|runs", q):
             return {"intent": "OVER_RUNS", "over_num": over_num}
         if re.search(
-            r"top scorer|highest scorer|most runs|leading scorer|who scored the most|highest run",
+            r"top scorer|highest scorer|most runs|leading scorer|who scored the most|highest run"
+            r"|\bbest\s+(?:batter|batsman|batting)\b|\btop\s+(?:batter|batsman|batting)\b"
+            r"|(?:scored|scoring|scores)\s+the\s+most",
             q,
         ):
             return {"intent": "TOP_SCORER"}
         if re.search(
-            r"most wickets|leading wicket|top wicket|best bowling|who took the most wickets",
+            r"most wickets|leading wicket|top wicket|best bowling|who took the most wickets"
+            r"|\bbest\s+(?:bowler|bowling)\b|\btop\s+(?:bowler|bowling)\b",
             q,
         ):
             return {"intent": "MOST_WICKETS"}
@@ -966,9 +972,13 @@ class AIService:
         if intent == "UNSUPPORTED":
             return UNSUPPORTED_ANSWER
         if intent == "TOP_SCORER":
-            return self._answer_top_scorer(facts)
+            return self._answer_top_scorer(
+                facts, current_innings_only=self._is_current_innings_question(normalized_q)
+            )
         if intent == "MOST_WICKETS":
-            return self._answer_most_wickets(facts)
+            return self._answer_most_wickets(
+                facts, current_innings_only=self._is_current_innings_question(normalized_q)
+            )
         if intent == "CURRENT_SCORE":
             return self._answer_current_score(facts)
         if intent == "RUN_RATE":
@@ -1105,38 +1115,150 @@ class AIService:
                     continue
         return default
 
-    def _answer_top_scorer(self, facts: dict[str, Any]) -> str:
-        batters = self._batters(facts, prefer_current=True)
-        active = [
-            row
-            for row in batters
-            if self._numeric(row, "balls", "balls_faced") > 0 or self._numeric(row, "runs") > 0
-        ]
-        pool = active or batters
-        if not pool:
+    @staticmethod
+    def _is_current_innings_question(normalized_q: str) -> bool:
+        """True only when the question explicitly scopes to the innings in progress.
+
+        Default behaviour for "who is the best batter?" is to consider every
+        innings of the current game, because as soon as innings 2 begins the
+        current-innings-only view is almost entirely 0-run batters.
+        """
+        return bool(
+            re.search(
+                r"this\s+innings|current\s+innings|in\s+this\s+(?:innings|inning)"
+                r"|this\s+inning\b",
+                normalized_q,
+            )
+        )
+
+    def _innings_label(self, row: dict[str, Any]) -> str | None:
+        innings = row.get("innings")
+        try:
+            return f"innings {int(innings)}"
+        except (TypeError, ValueError):
+            return None
+
+    def _answer_top_scorer(
+        self,
+        facts: dict[str, Any],
+        *,
+        current_innings_only: bool = False,
+    ) -> str:
+        """Top run scorer across every innings of the current game by default.
+
+        Scoping to ``current_innings`` only happens when the question explicitly
+        asks about "this innings" / "current innings"; otherwise innings 2
+        starting would hide the real top scorer from innings 1.
+        """
+        batters = self._batters(facts, prefer_current=current_innings_only)
+        if not batters:
             return "No batting figures are available yet."
+
+        # A batter with runs always beats a batter with none: never report a
+        # 0-run innings-2 batter while someone in this game has actually scored.
+        scored = [row for row in batters if self._numeric(row, "runs") > 0]
+        pool = scored or [
+            row for row in batters if self._numeric(row, "balls", "balls_faced") > 0
+        ] or batters
+
         best = max(self._numeric(row, "runs") for row in pool)
         leaders = [row for row in pool if self._numeric(row, "runs") == best]
-        names = [self._player_name(row) for row in leaders]
-        runs = int(best)
-        if len(names) == 1:
-            return f"{names[0]} is the top scorer with {runs} runs."
-        joined = " and ".join(names)
-        return f"{joined} are tied as top scorers with {runs} runs."
 
-    def _answer_most_wickets(self, facts: dict[str, Any]) -> str:
-        bowlers = self._bowlers(facts, prefer_current=True)
+        # Tie-break on strike rate, then on fewer balls faced, so the better
+        # innings is named rather than whichever row happened to come first.
+        leaders.sort(
+            key=lambda row: (
+                -self._numeric(row, "strike_rate", default=-1.0),
+                self._numeric(row, "balls", "balls_faced", default=float("inf")),
+            )
+        )
+
+        runs = int(best)
+        top = leaders[0]
+        balls = int(self._numeric(top, "balls", "balls_faced"))
+        innings_label = self._innings_label(top)
+
+        if runs == 0:
+            return "No batter has scored a run yet, so there is no top scorer."
+
+        # True ties: same runs AND same balls faced (identical innings).
+        tied = [
+            row
+            for row in leaders[1:]
+            if self._numeric(row, "balls", "balls_faced") == balls
+        ]
+        if tied:
+            names = ", ".join(
+                f"{self._player_name(row)} ({runs} runs off {balls} balls)"
+                for row in [top, *tied]
+            )
+            return f"{names} are tied as top scorers with {runs} runs off {balls} balls."
+
+        answer = f"{self._player_name(top)} is the top scorer with {runs} runs off {balls} balls"
+        if innings_label and not current_innings_only:
+            answer += f" ({innings_label})"
+        return answer + "."
+
+    def _answer_most_wickets(
+        self,
+        facts: dict[str, Any],
+        *,
+        current_innings_only: bool = False,
+    ) -> str:
+        """Most wickets across every innings of the current game by default."""
+        bowlers = self._bowlers(facts, prefer_current=current_innings_only)
         if not bowlers:
             return "No bowling figures are available yet."
-        best = max(self._numeric(row, "wickets") for row in bowlers)
-        leaders = [row for row in bowlers if self._numeric(row, "wickets") == best]
-        names = [self._player_name(row) for row in leaders]
+
+        # Prefer bowlers who actually bowled over empty placeholder cards.
+        active = [
+            row
+            for row in bowlers
+            if self._numeric(row, "wickets") > 0
+            or self._numeric(row, "legal_balls", "balls") > 0
+        ]
+        pool = active or bowlers
+
+        best = max(self._numeric(row, "wickets") for row in pool)
+        if best <= 0:
+            return "No wickets have been taken yet, so there is no leading wicket-taker."
+
+        leaders = [row for row in pool if self._numeric(row, "wickets") == best]
+        # Tie-break on the cheaper spell (economy, then runs conceded).
+        leaders.sort(
+            key=lambda row: (
+                self._numeric(row, "economy", default=float("inf")),
+                self._numeric(row, "runs", "runs_conceded", default=float("inf")),
+            )
+        )
+
         wickets = int(best)
         label = "wicket" if wickets == 1 else "wickets"
-        if len(names) == 1:
-            return f"{names[0]} has the most wickets with {wickets} {label}."
-        joined = " and ".join(names)
-        return f"{joined} are tied for the most wickets with {wickets} {label}."
+        top = leaders[0]
+        conceded = int(self._numeric(top, "runs", "runs_conceded"))
+        innings_label = self._innings_label(top)
+
+        # True ties: same wickets AND same runs conceded.
+        tied = [
+            row
+            for row in leaders[1:]
+            if self._numeric(row, "runs", "runs_conceded") == conceded
+        ]
+        if tied:
+            names = ", ".join(
+                f"{self._player_name(row)} ({wickets} {label}, "
+                f"{int(self._numeric(row, 'runs', 'runs_conceded'))} runs conceded)"
+                for row in [top, *tied]
+            )
+            return f"{names} are tied for the most wickets."
+
+        answer = (
+            f"{self._player_name(top)} has the most wickets with {wickets} {label}, "
+            f"conceding {conceded} runs"
+        )
+        if innings_label and not current_innings_only:
+            answer += f" ({innings_label})"
+        return answer + "."
 
     def _answer_current_score(self, facts: dict[str, Any]) -> str:
         board = self._current_scoreboard(facts)
