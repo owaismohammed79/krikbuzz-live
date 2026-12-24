@@ -29,20 +29,19 @@ export function AuthModal() {
   const [simMessage, setSimMessage] = useState<string | null>(null);
 
   const titleId = useId();
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const firstFieldRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
+    dialogRef.current?.showModal();
     firstFieldRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
   }, [open, mode]);
 
   const close = () => {
+    dialogRef.current?.close();
     setOpen(false);
+    setPassword("");
     setError(null);
   };
 
@@ -57,7 +56,6 @@ export function AuthModal() {
           : await login({ email, password });
       persistAuth(result.token, result.user);
       setAuth(result.token, result.user);
-      setPassword("");
       close();
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Unable to authenticate. Try again.");
@@ -88,9 +86,9 @@ export function AuthModal() {
   if (user) {
     return (
       <div className="flex flex-wrap items-center justify-end gap-2">
-        <span className="inline-flex items-center gap-2 rounded-lg bg-slate-800 px-3 py-2">
+        <span className="hidden min-w-0 items-center gap-2 rounded-lg bg-slate-800 px-3 py-2 sm:inline-flex">
           <UserRound className="h-4 w-4 text-slate-300" aria-hidden="true" />
-          <span className="title-4 text-slate-100">{user.name}</span>
+          <span className="title-4 max-w-40 truncate text-slate-100">{user.name}</span>
           <span
             className={`caption-4 rounded-md px-2 py-1 uppercase tracking-wide ${
               user.role === "admin"
@@ -106,10 +104,11 @@ export function AuthModal() {
             type="button"
             onClick={() => void onSimulate()}
             disabled={simBusy}
+            aria-label="Simulate ball"
             className="button-sm inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-3 py-2 text-charcoal-900 disabled:opacity-60"
           >
             <Zap className="h-4 w-4" aria-hidden="true" />
-            {simBusy ? "Simulating…" : "Simulate Ball"}
+            <span className="hidden sm:inline">{simBusy ? "Simulating…" : "Simulate Ball"}</span>
           </button>
         )}
         <button
@@ -144,17 +143,14 @@ export function AuthModal() {
       </button>
 
       {open && (
-        <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 sm:items-center"
-          onClick={close}
+        <dialog
+          ref={dialogRef}
+          aria-labelledby={titleId}
+          className="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl bg-charcoal-800 text-slate-100 shadow-xl backdrop:bg-black/70"
+          onCancel={close}
+          onClick={(event) => { if (event.target === event.currentTarget) close(); }}
         >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby={titleId}
-            className="w-full max-w-md rounded-2xl bg-charcoal-800 p-4 shadow-xl sm:p-6"
-            onClick={(event) => event.stopPropagation()}
-          >
+          <div className="p-4 sm:p-6">
             <div className="mb-4 flex items-start justify-between gap-4">
               <div>
                 <h2 id={titleId} className="heading-6">
@@ -203,8 +199,9 @@ export function AuthModal() {
                     value={name}
                     onChange={(event) => setName(event.target.value)}
                     required
+                    maxLength={120}
                     autoComplete="name"
-                    className="body-6 w-full rounded-lg border border-slate-700 bg-charcoal-900 px-3 py-2 text-slate-100"
+                    className="w-full rounded-lg border lg:text-sm border-slate-700 bg-charcoal-900 px-3 py-2 text-slate-100"
                   />
                 </label>
               )}
@@ -217,7 +214,7 @@ export function AuthModal() {
                   onChange={(event) => setEmail(event.target.value)}
                   required
                   autoComplete="email"
-                  className="body-6 w-full rounded-lg border border-slate-700 bg-charcoal-900 px-3 py-2 text-slate-100"
+                  className="w-full rounded-lg border lg:text-sm border-slate-700 bg-charcoal-900 px-3 py-2 text-slate-100"
                 />
               </label>
               <label className="block">
@@ -229,7 +226,7 @@ export function AuthModal() {
                   required
                   minLength={6}
                   autoComplete={mode === "login" ? "current-password" : "new-password"}
-                  className="body-6 w-full rounded-lg border border-slate-700 bg-charcoal-900 px-3 py-2 text-slate-100"
+                  className="w-full rounded-lg border lg:text-sm border-slate-700 bg-charcoal-900 px-3 py-2 text-slate-100"
                 />
               </label>
 
@@ -249,7 +246,7 @@ export function AuthModal() {
               </button>
             </form>
           </div>
-        </div>
+        </dialog>
       )}
     </>
   );
