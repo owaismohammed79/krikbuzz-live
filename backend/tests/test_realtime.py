@@ -23,7 +23,9 @@ import websockets
 from httpx import AsyncClient
 from websockets.asyncio.client import ClientConnection
 
+from app.db import AsyncSessionLocal
 from app.main import app
+from app.routers import ws as ws_router
 
 FAN_OUT_DEADLINE_SECONDS = 1.0
 CLIENT_COUNT = 50
@@ -299,11 +301,65 @@ async def test_replay_from_zero_reconstructs_full_history(
         await ws.close()
 
 
+async def test_idle_socket_releases_database_after_replay(
+    live_server: dict[str, Any],
+    async_client: AsyncClient,
+    admin_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # StaticPool lets all SQLite clients share one connection, hiding pool
+    # starvation. Check the transaction lifetime while the socket stays open.
+    sessions = []
+
+    def track_session():
+        session = AsyncSessionLocal()
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(ws_router, "AsyncSessionLocal", track_session)
+    first = await _simulate(async_client, admin_token)
+    ws = await _connect(_ws_url(live_server))
+    try:
+        assert (await _recv_json(ws, want="ball"))["seq"] == first["seq"]
+        assert sessions and not any(db.in_transaction() for db in sessions)
+        second = await _simulate(async_client, admin_token)
+        assert (await _recv_json(ws, want="ball"))["seq"] == second["seq"]
+        assert not any(db.in_transaction() for db in sessions)
+    finally:
+        await ws.close()
+
+
 async def test_websocket_rejects_unknown_match(live_server: dict[str, Any]) -> None:
     ws = await _connect(_ws_url(live_server, match_id="ghost", since=0))
     try:
         # The handler closes the socket without sending anything.
         with pytest.raises(websockets.exceptions.ConnectionClosed):
             await asyncio.wait_for(ws.recv(), timeout=5.0)
+    finally:
+        await ws.close()
+
+
+async def test_replay_matches_live_at_innings_and_game_boundaries(
+    live_server: dict[str, Any], async_client: AsyncClient, admin_token: str,
+) -> None:
+    from app.models import Match
+
+    async with AsyncSessionLocal() as db:
+        match = await db.get(Match, "demo")
+        assert match is not None
+        match.overs_limit = 1
+        await db.commit()
+
+    # 6 singles, then a chase won in two balls, then a new game.
+    live = [await _simulate(async_client, admin_token, runs_off_bat=r) for r in [1] * 6 + [6, 1, 2]]
+    assert "result_text" in live[7] and live[8]["game_id"] != live[7]["game_id"]
+    ws = await _connect(_ws_url(live_server))
+    try:
+        for expected in live:
+            frame = await _recv_json(ws, want="ball")
+            assert frame["seq"] == expected["seq"]
+            assert frame.get("result_text") == expected.get("result_text")
+            assert frame["prediction_window"] == expected["prediction_window"]
+            assert frame["scoreboard"] == expected["scoreboard"]
     finally:
         await ws.close()

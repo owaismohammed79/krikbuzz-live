@@ -29,10 +29,10 @@ from starlette.websockets import WebSocketState
 from app.db import AsyncSessionLocal
 from app.models import Ball, Game, Match
 from app.services.cricket_engine import (
-    compute_prediction_window,
-    compute_scoreboard,
+    innings_complete,
     serialize_ball,
 )
+from app.services.match_ops import match_view
 from app.services.predictions import get_leaderboard_entries
 from app.services.pubsub import CLOSE_SENTINEL, pubsub_manager, serialize_event
 
@@ -44,15 +44,6 @@ SEND_TIMEOUT_SECONDS = 2.0
 
 async def _send_text(websocket: WebSocket, message: str) -> None:
     await asyncio.wait_for(websocket.send_text(message), timeout=SEND_TIMEOUT_SECONDS)
-
-
-async def _load_match_balls(db: AsyncSession, match_id: str, since: int) -> list[Ball]:
-    result = await db.execute(
-        select(Ball)
-        .where(Ball.match_id == match_id, Ball.seq > since)
-        .order_by(Ball.seq.asc())
-    )
-    return list(result.scalars().all())
 
 
 async def _game_balls_upto(db: AsyncSession, game_id: int, seq: int) -> list[Ball]:
@@ -75,33 +66,19 @@ def _ball_frame(
     innings1_total = sum(
         int(b.runs_off_bat or 0) + int(b.extras or 0) for b in game_balls if b.innings == 1
     )
-    current_innings = int(game.current_innings) if game is not None else innings
-    game_status = game.status if game is not None else "live"
-    scoreboard = compute_scoreboard(
-        game_balls,
-        innings,
-        match.team_a,
-        match.team_b,
-        match.overs_limit,
-        ball.game_id,
-        ball.seq,
-        innings1_total=innings1_total if innings == 2 else None,
+    # The persisted game may have ended since this ball was played.
+    ended = innings_complete(
+        game_balls, innings, match.overs_limit, innings1_total if innings == 2 else None
     )
-    prediction_window = compute_prediction_window(
-        game_balls,
-        ball.game_id,
-        current_innings,
-        match.overs_limit,
-        game_status,
-    )
+    current_innings = 2 if ended else innings
+    game_status = "completed" if innings == 2 and ended else "live"
     payload: dict[str, Any] = {
         "type": "ball",
         "matchId": match.id,
         **serialize_ball(ball),
-        "scoreboard": scoreboard,
-        "prediction_window": prediction_window,
+        **match_view(match, game_balls, current_innings, game_status),
     }
-    if game is not None and game.status == "completed" and game.result_text:
+    if game_status == "completed" and game is not None and game.result_text:
         payload["result_text"] = game.result_text
     return payload
 
@@ -138,59 +115,37 @@ async def _send_frame(websocket: WebSocket, frame: dict[str, Any]) -> None:
     await _send_text(websocket, serialize_event(frame))
 
 
-async def _send_ball(websocket: WebSocket, db: AsyncSession, match: Match, ball: Ball) -> None:
-    game = await db.get(Game, ball.game_id)
-    game_balls = await _game_balls_upto(db, ball.game_id, ball.seq)
-    await _send_frame(websocket, _ball_frame(match, game, game_balls, ball))
-
-
-async def _replay_from_db(
+async def _replay(
     websocket: WebSocket,
-    db: AsyncSession,
-    match: Match,
+    match_id: str,
     since: int,
+    through: int | None = None,
 ) -> int:
-    """Step 2: flush ``seq > since`` ordered ``seq ASC`` and return last sent seq."""
-    last_sent_seq = since
-    balls = await _load_match_balls(db, match.id, since)
-    for frame in await _build_frames(db, match, balls):
-        await _send_frame(websocket, frame)
-        last_sent_seq = int(frame["seq"])
-    return last_sent_seq
+    """Release the connection before waiting on a fan, even during replay."""
+    async with AsyncSessionLocal() as db:
+        match = await db.get(Match, match_id)
+        if match is None:
+            raise WebSocketDisconnect(code=1008)
+        query = select(Ball).where(Ball.match_id == match_id, Ball.seq > since)
+        if through is not None:
+            query = query.where(Ball.seq <= through)
+        balls = await db.scalars(query.order_by(Ball.seq))
+        frames = await _build_frames(db, match, list(balls))
 
-
-async def _fill_gap(
-    websocket: WebSocket,
-    db: AsyncSession,
-    match: Match,
-    last_sent_seq: int,
-    next_seq: int,
-) -> int:
-    """Recover a missed ``seq`` range from Postgres before continuing."""
-    if next_seq <= last_sent_seq + 1:
-        return last_sent_seq
-    missing = [
-        ball
-        for ball in await _load_match_balls(db, match.id, last_sent_seq)
-        if int(ball.seq) < next_seq
-    ]
-    for frame in await _build_frames(db, match, missing):
+    for frame in frames:
         await _send_frame(websocket, frame)
-        last_sent_seq = max(last_sent_seq, int(frame["seq"]))
-    return last_sent_seq
+        since = frame["seq"]
+    return since
 
 
 async def _forward_live_event(
     websocket: WebSocket,
-    db: AsyncSession,
-    match: Match,
+    match_id: str,
     raw: str,
     last_sent_seq: int,
 ) -> int:
-    """Step 3: deduplicate, gap-fill and forward one buffered frame."""
     if raw == CLOSE_SENTINEL:
         raise WebSocketDisconnect(code=1008)
-
     try:
         event = json.loads(raw)
     except json.JSONDecodeError:
@@ -199,136 +154,66 @@ async def _forward_live_event(
         return last_sent_seq
 
     if event.get("type") == "ball":
-        try:
-            seq = int(event.get("seq") or 0)
-        except (TypeError, ValueError):
+        seq = event.get("seq")
+        if type(seq) is not int or seq <= last_sent_seq:
             return last_sent_seq
-        if seq <= last_sent_seq:
-            # Duplicate already covered by the DB replay: discard.
-            return last_sent_seq
-        last_sent_seq = await _fill_gap(websocket, db, match, last_sent_seq, seq)
-        if seq <= last_sent_seq:
-            return last_sent_seq
-        if "scoreboard" not in event or "prediction_window" not in event:
-            ball = await db.scalar(
-                select(Ball).where(Ball.match_id == match.id, Ball.seq == seq)
-            )
-            if ball is not None:
-                await _send_ball(websocket, db, match, ball)
-                return seq
-            # Not (yet) persisted: never let it advance last_sent_seq.
-            return last_sent_seq
+        if seq != last_sent_seq + 1 or "scoreboard" not in event or "prediction_window" not in event:
+            # Publishers commit before broadcasting. Recover the entire range
+            # including this delivery, and advance only to a persisted ball.
+            return await _replay(websocket, match_id, last_sent_seq, seq)
         await _send_text(websocket, raw)
         return seq
 
-    # Non-ball events (commentary / chat / leaderboard) never move last_sent_seq.
     if event.get("type") == "leaderboard" and "leaderboard" not in event:
-        event = dict(event)
-        event["leaderboard"] = await get_leaderboard_entries(db, match.id)
+        async with AsyncSessionLocal() as db:
+            event["leaderboard"] = await get_leaderboard_entries(db, match_id)
         await _send_frame(websocket, event)
-        return last_sent_seq
-
-    await _send_text(websocket, raw)
+    else:
+        await _send_text(websocket, raw)
     return last_sent_seq
 
 
-def _drain_nowait(queue: asyncio.Queue[str]) -> list[str]:
-    frames: list[str] = []
-    while True:
-        try:
-            frames.append(queue.get_nowait())
-        except asyncio.QueueEmpty:
-            break
-    return frames
+async def _stream(websocket: WebSocket, match_id: str, since: int) -> None:
+    # One FIFO buffers during replay and carries live events thereafter.
+    queue, unsubscribe = await pubsub_manager.subscribe(match_id)
+    try:
+        seq = await _replay(websocket, match_id, since)
+        while True:
+            seq = await _forward_live_event(websocket, match_id, await queue.get(), seq)
+    finally:
+        await unsubscribe()
 
 
-async def _close_quietly(websocket: WebSocket) -> None:
-    if websocket.client_state == WebSocketState.CONNECTED:
-        try:
-            await websocket.close()
-        except Exception:
-            pass
+async def _wait_for_disconnect(websocket: WebSocket) -> None:
+    while (await websocket.receive())["type"] != "websocket.disconnect":
+        pass
 
 
 @router.websocket("/ws")
 async def match_websocket(
     websocket: WebSocket,
     matchId: str = Query("demo"),
-    since: int = Query(0),
+    since: int = Query(0, ge=0),
 ) -> None:
     await websocket.accept()
-    queue: Optional[asyncio.Queue[str]] = None
-    unsubscribe = None
-    getter: Optional[asyncio.Task[str]] = None
+    tasks = (
+        asyncio.create_task(_stream(websocket, matchId, since)),
+        asyncio.create_task(_wait_for_disconnect(websocket)),
+    )
     try:
-        # Step 1: subscribe (buffering mode) before any Postgres query.
-        queue, unsubscribe = await pubsub_manager.subscribe(matchId)
-
-        async with AsyncSessionLocal() as db:
-            match = await db.get(Match, matchId)
-            if match is None:
-                await _close_quietly(websocket)
-                return
-
-            # Step 2: DB replay.
-            last_sent_seq = await _replay_from_db(
-                websocket, db, match, int(since or 0)
-            )
-
-            # Step 3: drain frames buffered during the replay, deduplicated.
-            for raw in _drain_nowait(queue):
-                last_sent_seq = await _forward_live_event(
-                    websocket, db, match, raw, last_sent_seq
-                )
-
-            # Steady state: interleave queue reads with disconnect detection.
-            # The pending ``queue.get()`` is kept across iterations so a frame
-            # can never be dequeued and then dropped by a cancellation.
-            while True:
-                if getter is None:
-                    getter = asyncio.create_task(queue.get())
-                receiver = asyncio.create_task(websocket.receive())
-                done, pending = await asyncio.wait(
-                    {getter, receiver},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-
-                if receiver in pending:
-                    receiver.cancel()
-                    try:
-                        await receiver
-                    except (asyncio.CancelledError, Exception):
-                        pass
-
-                if getter in done:
-                    raw = getter.result()
-                    getter = None
-                    last_sent_seq = await _forward_live_event(
-                        websocket, db, match, raw, last_sent_seq
-                    )
-                    for buffered in _drain_nowait(queue):
-                        last_sent_seq = await _forward_live_event(
-                            websocket, db, match, buffered, last_sent_seq
-                        )
-
-                if receiver in done:
-                    message = receiver.result()
-                    if message.get("type") == "websocket.disconnect":
-                        break
-    except (WebSocketDisconnect, asyncio.TimeoutError, asyncio.CancelledError):
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    except (WebSocketDisconnect, asyncio.TimeoutError):
         pass
     except Exception:
         logger.exception("WebSocket session failed for match %s", matchId)
     finally:
-        if getter is not None:
-            getter.cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if websocket.client_state == WebSocketState.CONNECTED:
             try:
-                await getter
-            except (asyncio.CancelledError, Exception):
+                await websocket.close()
+            except (WebSocketDisconnect, RuntimeError):
                 pass
-        if unsubscribe is not None:
-            try:
-                await unsubscribe()
-            except Exception:
-                pass
-        await _close_quietly(websocket)
