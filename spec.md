@@ -293,3 +293,25 @@ Because Groq's Free Plan is capped at **10 RPM / 100 RPD** per model (Dec 2026) 
 - **Reconnect Replay:** Monotonic per-match `seq` + subscribe-before-replay buffering + DB gap recovery.
 - **Anti-Hallucination:** Hybrid intent classification -> deterministic SQL/Python calculations + `UNSUPPORTED` refusal + ball-only async commentary.
 - **100,000 Concurrent Fans:** Rather than guessing blindly, we would profile actual CPU, bandwidth, memory, and DB load under realistic traffic—noting that unsharded fan chat broadcast amplification ($O(N \times M)$) is often a major pressure point that can be mitigated by sharding chat into smaller rooms ("stands"), alongside gateway horizontal scaling and recent-ball caching if reconnect storms pressure Postgres.
+
+---
+
+## 12. Running & Verifying Locally
+
+```sh
+test -f .env || cp .env.example .env
+docker compose up --build -d
+docker compose ps
+curl -fsS http://localhost:3000/api/health
+```
+
+- **UI:** [http://localhost:3000](http://localhost:3000) (mobile-first and desktop layouts)
+- **API Docs:** [http://localhost:8000/docs](http://localhost:8000/docs)
+- **Trace Simulator → DB → UI:** `docker compose logs -f simulator api` alongside `curl -s http://localhost:3000/api/matches/demo/balls?current=true`
+- **Backend Tests:** `docker compose run --rm --no-deps api python -m pytest -q`
+- **Frontend Tests & Build:** `cd frontend && npm ci && node --test tests/*.test.mjs && npm run build`
+- **50-Client Postgres/Redis Probe:**
+  ```sh
+  PROBE_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:28432/krik_probe \
+  PROBE_REDIS_URL=redis://127.0.0.1:28379/0 python -m tests.probe_realtime
+  ```
