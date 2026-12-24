@@ -8,40 +8,22 @@ from app.auth import require_admin
 from app.db import get_db
 from app.models import Ball, Game, Match, User
 from app.schemas import SimulateDelivery
-from app.services.cricket_engine import (
-    compute_prediction_window,
-    compute_scoreboard,
-    serialize_ball,
-)
-from app.services.match_ops import load_game_balls, record_delivery
+from app.services.cricket_engine import serialize_ball
+from app.services.match_ops import match_view, record_delivery
 
 router = APIRouter(prefix="/api/matches", tags=["matches"])
 
 
-async def _snapshot_for_match(db: AsyncSession, match: Match) -> dict[str, Any]:
-    game = await db.get(Game, match.current_game_id) if match.current_game_id else None
-    balls = await load_game_balls(db, game.id) if game is not None else []
-    innings = int(game.current_innings) if game is not None else 1
-    game_id = game.id if game is not None else None
-    game_status = game.status if game is not None else "live"
-    innings1_total = sum((b.runs_off_bat or 0) + (b.extras or 0) for b in balls if b.innings == 1)
-    scoreboard = compute_scoreboard(
-        balls,
-        innings,
-        match.team_a,
-        match.team_b,
-        match.overs_limit,
-        game_id,
-        match.last_seq,
-        innings1_total=innings1_total if innings == 2 else None,
+async def _snapshot_for_match(
+    db: AsyncSession, match: Match, game: Game | None,
+) -> tuple[dict[str, Any], list[Ball]]:
+    # Match and Game came from one read. Ignore deliveries committed after it.
+    result = await db.scalars(
+        select(Ball)
+        .where(Ball.game_id == match.current_game_id, Ball.seq <= match.last_seq)
+        .order_by(Ball.seq)
     )
-    prediction_window = compute_prediction_window(
-        balls,
-        game_id,
-        innings,
-        match.overs_limit,
-        game_status,
-    )
+    balls = list(result)
     return {
         "id": match.id,
         "title": match.title,
@@ -49,20 +31,23 @@ async def _snapshot_for_match(db: AsyncSession, match: Match) -> dict[str, Any]:
         "team_b": match.team_b,
         "status": match.status,
         "overs_limit": match.overs_limit,
-        "game_id": game_id,
+        "game_id": match.current_game_id,
         "last_seq": match.last_seq,
-        "scoreboard": scoreboard,
-        "prediction_window": prediction_window,
-        "result_text": game.result_text if game is not None else None,
-    }
+        **match_view(match, balls, game.current_innings if game else 1, game.status if game else "live"),
+        "result_text": game.result_text if game else None,
+    }, balls
+
+
+_matches = select(Match, Game).outerjoin(Game, Game.id == Match.current_game_id)
 
 
 @router.get("")
 async def list_matches(db: AsyncSession = Depends(get_db)) -> dict:
-    result = await db.execute(select(Match).order_by(Match.created_at.asc()))
+    result = await db.execute(_matches.order_by(Match.created_at))
     matches = []
-    for match in result.scalars().all():
-        matches.append(await _snapshot_for_match(db, match))
+    for match, game in result:
+        summary, _ = await _snapshot_for_match(db, match, game)
+        matches.append(summary)
     return {"matches": matches}
 
 
@@ -70,23 +55,27 @@ async def list_matches(db: AsyncSession = Depends(get_db)) -> dict:
 async def list_balls(
     match_id: str,
     since: int = Query(0, ge=0),
+    current: bool = False,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    match = await db.get(Match, match_id)
-    if match is None:
+    row = (await db.execute(_matches.where(Match.id == match_id))).one_or_none()
+    if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found")
 
-    result = await db.execute(
-        select(Ball)
-        .where(Ball.match_id == match_id, Ball.seq > since)
-        .order_by(Ball.seq.asc())
-    )
-    balls = [serialize_ball(ball) for ball in result.scalars().all()]
-    snapshot = await _snapshot_for_match(db, match)
+    match, game = row
+    snapshot, balls = await _snapshot_for_match(db, match, game)
+    if not current:
+        balls = list(await db.scalars(
+            select(Ball)
+            .where(Ball.match_id == match_id, Ball.seq > since, Ball.seq <= match.last_seq)
+            .order_by(Ball.seq)
+        ))
     return {
-        "balls": balls,
+        "balls": [serialize_ball(ball) for ball in balls if ball.seq > since],
         "last_seq": match.last_seq,
         "scoreboard": snapshot["scoreboard"],
+        "prediction_window": snapshot["prediction_window"],
+        "result_text": snapshot["result_text"],
     }
 
 

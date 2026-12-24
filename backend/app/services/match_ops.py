@@ -154,6 +154,22 @@ def _schedule_commentary(ball_dict: dict[str, Any]) -> None:
         return
 
 
+def match_view(
+    match: Match, balls: list[Ball], innings: int, game_status: str,
+) -> dict[str, Any]:
+    """Score and next prediction for the same game prefix, live or replayed."""
+    game_id = balls[-1].game_id if balls else match.current_game_id
+    seq = balls[-1].seq if balls else match.last_seq
+    return {
+        "scoreboard": compute_scoreboard(
+            balls, innings, match.team_a, match.team_b, match.overs_limit, game_id, seq,
+        ),
+        "prediction_window": compute_prediction_window(
+            balls, game_id, innings, match.overs_limit, game_status,
+        ),
+    }
+
+
 async def record_delivery(
     db: AsyncSession,
     match_id: str,
@@ -239,31 +255,12 @@ async def record_delivery(
         game.status = "completed"
         game.result_text = _result_text(match, innings1_total, innings2_runs, innings2_wickets)
 
-    display_innings = innings
-    scoreboard = compute_scoreboard(
-        balls,
-        display_innings,
-        match.team_a,
-        match.team_b,
-        match.overs_limit,
-        game.id,
-        match.last_seq,
-        innings1_total=innings1_total if display_innings == 2 else None,
-    )
-    pred_window = compute_prediction_window(
-        balls,
-        game.id,
-        game.current_innings,
-        match.overs_limit,
-        game.status,
-    )
     ball_dict = serialize_ball(ball)
     payload = {
         "type": "ball",
         "matchId": match.id,
         **ball_dict,
-        "scoreboard": scoreboard,
-        "prediction_window": pred_window,
+        **match_view(match, balls, game.current_innings, game.status),
     }
     if game.status == "completed":
         payload["result_text"] = game.result_text
