@@ -43,12 +43,10 @@ TASK_PROVIDER_ORDER: dict[str, tuple[str, ...]] = {
     "commentary": ("gemini", "groq", "openrouter"),
     "moderation": MODERATION_PROVIDER_ORDER,
     "ask_intent": ASK_PROVIDER_ORDER,
-    "ask_general": ASK_PROVIDER_ORDER,
 }
 
 TASK_MODEL_OVERRIDES: dict[tuple[str, str], tuple[str, ...]] = {
     ("ask_intent", "groq"): GROQ_ASK_MODELS,
-    ("ask_general", "groq"): GROQ_ASK_MODELS,
     ("moderation", "groq"): ("openai/gpt-oss-20b",),
     # NOTE: there is deliberately NO ("moderation", "gemini") override. A stale
     # entry here previously pinned the deprecated "gemini-2.5-flash-lite", which
@@ -277,25 +275,6 @@ def factual_commentary_fallback(ball_data: dict[str, Any]) -> str:
     if not parts:
         return "No run."
     return " ".join(parts)
-
-
-def _extract_json_object(text: str) -> dict[str, Any] | None:
-    if not text:
-        return None
-    stripped = text.strip()
-    try:
-        parsed = json.loads(stripped)
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        pass
-    match = re.search(r"\{.*\}", stripped, flags=re.DOTALL)
-    if not match:
-        return None
-    try:
-        parsed = json.loads(match.group(0))
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        return None
 
 
 def _clean_model_text(text: str | None) -> str:
@@ -846,94 +825,37 @@ class AIService:
             q,
         ):
             return {"intent": "CURRENT_SCORE"}
-        if player and re.search(
-            r"how many|stats?|runs|wickets|score|figures|balls|strike",
-            q,
-        ):
+        if player:
             return {"intent": "PLAYER_STATS", "player": player}
         if re.search(r"\bscore\b|\bscoreboard\b", q):
             return {"intent": "CURRENT_SCORE"}
-        if player:
-            return {"intent": "PLAYER_STATS", "player": player}
         return {"intent": "GENERAL_MATCH_QUERY"}
 
     async def _classify_intent(self, question: str, facts: dict[str, Any]) -> dict[str, Any]:
-        keyword = self.classify_intent_keywords(question, facts)
-        if keyword["intent"] in {"INJECTION", "UNSUPPORTED"}:
-            return keyword
-        if not self.has_any_provider():
-            return keyword
+        known = self.classify_intent_keywords(question, facts)
+        if known["intent"] != "GENERAL_MATCH_QUERY" or not self.has_any_provider():
+            return known
 
-        compact_facts = self._compact_facts(facts)
-        system = (
-            "Classify a cricket Ask-the-Match question. Return ONLY JSON with keys "
-            "intent, player, over_num. "
-            "intent must be one of: TOP_SCORER, MOST_WICKETS, CURRENT_SCORE, RUN_RATE, "
-            "OVER_RUNS, PLAYER_STATS, FALL_OF_WICKETS, BOUNDARIES, GENERAL_MATCH_QUERY, UNSUPPORTED. "
-            "Use UNSUPPORTED for weather, career stats, predictions, other matches, or anything "
-            "not present in the current match data. "
-            "player is a player name from the facts or null. over_num is an integer or null. "
-            "Do not answer the question."
+        # The model only chooses a calculation. Player and over identifiers
+        # must come from the fan's question, never from generated text.
+        labels = (
+            "TOP_SCORER", "MOST_WICKETS", "CURRENT_SCORE", "RUN_RATE",
+            "FALL_OF_WICKETS", "BOUNDARIES", "UNSUPPORTED",
         )
-        user = json.dumps({"question": question, "facts_index": compact_facts}, default=str)
         raw = await self.complete(
-            purpose="ask",
-            system=system,
-            user=user,
+            purpose="ask_intent",
+            system=(
+                "Classify this live cricket question. Return exactly one label: "
+                + ", ".join(labels)
+                + ". Use UNSUPPORTED for anything outside those match statistics."
+            ),
+            user=question,
             timeout=TIMEOUT_ASK,
             temperature=0.0,
-            max_tokens=80,
+            max_tokens=64,
         )
-        parsed = _extract_json_object(raw or "")
-        if not parsed:
-            return keyword
-        intent = str(parsed.get("intent") or "").strip().upper()
-        allowed = {
-            "TOP_SCORER",
-            "MOST_WICKETS",
-            "CURRENT_SCORE",
-            "RUN_RATE",
-            "OVER_RUNS",
-            "PLAYER_STATS",
-            "FALL_OF_WICKETS",
-            "BOUNDARIES",
-            "GENERAL_MATCH_QUERY",
-            "UNSUPPORTED",
-        }
-        if intent not in allowed:
-            return keyword
-        result: dict[str, Any] = {"intent": intent}
-        player = parsed.get("player") or keyword.get("player")
-        if player:
-            player = str(player)
-            # Only accept a player that actually appears in verified match facts;
-            # otherwise keep the deterministic keyword match (which is facts-derived).
-            if self._player_in_facts(player, facts):
-                result["player"] = player
-            elif keyword.get("player"):
-                result["player"] = str(keyword["player"])
-        over_num = parsed.get("over_num")
-        if over_num is None:
-            over_num = keyword.get("over_num")
-        if over_num is not None:
-            try:
-                parsed_over = int(over_num)
-            except (TypeError, ValueError):
-                parsed_over = None
-            if parsed_over is not None:
-                limit = int(self._match_meta(facts).get("overs_limit") or 0)
-                if parsed_over >= 1 and (limit <= 0 or parsed_over <= limit):
-                    result["over_num"] = parsed_over
-        if intent == "GENERAL_MATCH_QUERY" and keyword["intent"] not in {
-            "GENERAL_MATCH_QUERY",
-            "INJECTION",
-        }:
-            # Prefer a clear deterministic keyword intent over a vague LLM label.
-            return keyword
-        if intent == "PLAYER_STATS" and not result.get("player"):
-            # A player question we cannot ground is safer answered from score facts.
-            return {"intent": "CURRENT_SCORE"}
-        return result
+        label = (raw or "").strip().upper()
+        return {"intent": label if label in labels else "UNSUPPORTED"}
 
     async def _answer_from_facts(
         self,
@@ -942,11 +864,6 @@ class AIService:
         question: str,
         normalized_q: str,
     ) -> str:
-        if self._is_injection(normalized_q):
-            return INJECTION_ANSWER
-        if self._is_unsupported(normalized_q):
-            return UNSUPPORTED_ANSWER
-
         classified = await self._classify_intent(question, facts)
         intent = classified.get("intent") or "GENERAL_MATCH_QUERY"
 
@@ -967,136 +884,26 @@ class AIService:
         if intent == "RUN_RATE":
             return self._answer_run_rate(facts)
         if intent == "OVER_RUNS":
-            over_num = classified.get("over_num") or self._extract_over_num(normalized_q)
-            return self._answer_over_runs(facts, over_num)
+            return self._answer_over_runs(facts, classified["over_num"])
         if intent == "PLAYER_STATS":
-            player = classified.get("player") or self._match_player_name(normalized_q, facts)
-            if player and not self._player_in_facts(player, facts):
-                # Never echo a player the model invented; fall back to score facts.
-                return UNSUPPORTED_ANSWER
-            return self._answer_player_stats(facts, player)
+            return self._answer_player_stats(facts, classified["player"])
         if intent == "FALL_OF_WICKETS":
             return self._answer_fall_of_wickets(facts)
         if intent == "BOUNDARIES":
-            return self._answer_boundaries(facts, balls)
-        return await self._answer_general(facts, question)
+            return self._answer_boundaries(facts)
+        return UNSUPPORTED_ANSWER
 
-    def _as_records(
-        self,
-        value: Any,
-        *,
-        current_innings: int | None = None,
-        prefer_current: bool = False,
+    @staticmethod
+    def _cards(
+        facts: dict[str, Any], field: str, current_only: bool = False,
     ) -> list[dict[str, Any]]:
-        if value is None:
-            return []
-        if isinstance(value, list):
-            return [item for item in value if isinstance(item, dict)]
-        if not isinstance(value, dict):
-            return []
-
-        innings_lists = any(isinstance(item, list) for item in value.values())
-        if innings_lists:
-            records: list[dict[str, Any]] = []
-            keys: list[Any]
-            if prefer_current and current_innings is not None:
-                preferred = value.get(str(current_innings), value.get(current_innings))
-                if isinstance(preferred, list) and preferred:
-                    keys = [str(current_innings) if str(current_innings) in value else current_innings]
-                else:
-                    keys = list(value.keys())
-            else:
-                keys = list(value.keys())
-            for key in keys:
-                items = value.get(key)
-                if items is None and str(key).isdigit():
-                    items = value.get(int(key))
-                if not isinstance(items, list):
-                    continue
-                innings = None
-                try:
-                    innings = int(key)
-                except (TypeError, ValueError):
-                    innings = None
-                for item in items:
-                    if isinstance(item, dict):
-                        row = dict(item)
-                        if innings is not None:
-                            row.setdefault("innings", innings)
-                        records.append(row)
-            return records
-
-        records = []
-        for key, item in value.items():
-            if isinstance(item, dict):
-                row = dict(item)
-                row.setdefault("name", row.get("batter") or row.get("bowler") or key)
-                if "innings" not in row and str(key).isdigit():
-                    row["innings"] = int(key)
-                records.append(row)
-        return records
-
-    def _batters(self, facts: dict[str, Any], *, prefer_current: bool = False) -> list[dict[str, Any]]:
-        return self._as_records(
-            facts.get("batters"),
-            current_innings=facts.get("current_innings"),
-            prefer_current=prefer_current,
-        )
-
-    def _bowlers(self, facts: dict[str, Any], *, prefer_current: bool = False) -> list[dict[str, Any]]:
-        return self._as_records(
-            facts.get("bowlers"),
-            current_innings=facts.get("current_innings"),
-            prefer_current=prefer_current,
-        )
-
-    def _scoreboards(self, facts: dict[str, Any]) -> list[dict[str, Any]]:
-        raw = facts.get("scoreboards")
-        if isinstance(raw, dict):
-            boards = []
-            for key, item in raw.items():
-                if isinstance(item, dict):
-                    row = dict(item)
-                    if "innings" not in row:
-                        try:
-                            row["innings"] = int(key)
-                        except (TypeError, ValueError):
-                            row["innings"] = facts.get("current_innings")
-                    boards.append(row)
-            return boards
-        if isinstance(raw, list):
-            return [item for item in raw if isinstance(item, dict)]
-        if isinstance(facts.get("scoreboard"), dict):
-            return [facts["scoreboard"]]
-        return []
-
-    def _current_scoreboard(self, facts: dict[str, Any]) -> dict[str, Any]:
-        boards = self._scoreboards(facts)
-        current = facts.get("current_innings")
-        for board in boards:
-            try:
-                if int(board.get("innings")) == int(current):
-                    return board
-            except (TypeError, ValueError):
-                if board.get("innings") == current:
-                    return board
-        return boards[-1] if boards else {}
-
-    def _match_meta(self, facts: dict[str, Any]) -> dict[str, Any]:
-        match = facts.get("match")
-        return match if isinstance(match, dict) else {}
-
-    def _player_name(self, row: dict[str, Any]) -> str:
-        return str(row.get("name") or row.get("batter") or row.get("bowler") or "Unknown")
-
-    def _numeric(self, row: dict[str, Any], *keys: str, default: float = 0) -> float:
-        for key in keys:
-            if row.get(key) is not None:
-                try:
-                    return float(row[key])
-                except (TypeError, ValueError):
-                    continue
-        return default
+        """The engine groups each scorecard by innings, keyed by '1' and '2'."""
+        current = facts["current_innings"]
+        return [
+            {**row, "innings": innings}
+            for innings in range(current if current_only else 1, current + 1)
+            for row in facts[field][str(innings)]
+        ]
 
     @staticmethod
     def _is_current_innings_question(normalized_q: str) -> bool:
@@ -1114,160 +921,65 @@ class AIService:
             )
         )
 
-    def _innings_label(self, row: dict[str, Any]) -> str | None:
-        innings = row.get("innings")
-        try:
-            return f"innings {int(innings)}"
-        except (TypeError, ValueError):
-            return None
-
     def _answer_top_scorer(
-        self,
-        facts: dict[str, Any],
-        *,
-        current_innings_only: bool = False,
+        self, facts: dict[str, Any], *, current_innings_only: bool = False,
     ) -> str:
-        """Top run scorer across every innings of the current game by default.
-
-        Scoping to ``current_innings`` only happens when the question explicitly
-        asks about "this innings" / "current innings"; otherwise innings 2
-        starting would hide the real top scorer from innings 1.
-        """
-        batters = self._batters(facts, prefer_current=current_innings_only)
+        batters = self._cards(facts, "batters", current_innings_only)
         if not batters:
             return "No batting figures are available yet."
 
-        # A batter with runs always beats a batter with none: never report a
-        # 0-run innings-2 batter while someone in this game has actually scored.
-        scored = [row for row in batters if self._numeric(row, "runs") > 0]
-        pool = scored or [
-            row for row in batters if self._numeric(row, "balls", "balls_faced") > 0
-        ] or batters
+        def rank(row: dict[str, Any]) -> tuple[int, float, int]:
+            return row["runs"], row["strike_rate"], -row["balls"]
 
-        best = max(self._numeric(row, "runs") for row in pool)
-        leaders = [row for row in pool if self._numeric(row, "runs") == best]
-
-        # Tie-break on strike rate, then on fewer balls faced, so the better
-        # innings is named rather than whichever row happened to come first.
-        leaders.sort(
-            key=lambda row: (
-                -self._numeric(row, "strike_rate", default=-1.0),
-                self._numeric(row, "balls", "balls_faced", default=float("inf")),
-            )
-        )
-
-        runs = int(best)
-        top = leaders[0]
-        balls = int(self._numeric(top, "balls", "balls_faced"))
-        innings_label = self._innings_label(top)
-
+        top = max(batters, key=rank)
+        runs, balls = top["runs"], top["balls"]
         if runs == 0:
             return "No batter has scored a run yet, so there is no top scorer."
-
-        # True ties: same runs AND same balls faced (identical innings).
-        tied = [
-            row
-            for row in leaders[1:]
-            if self._numeric(row, "balls", "balls_faced") == balls
-        ]
-        if tied:
-            names = ", ".join(
-                f"{self._player_name(row)} ({runs} runs off {balls} balls)"
-                for row in [top, *tied]
-            )
-            return f"{names} are tied as top scorers with {runs} runs off {balls} balls."
-
-        answer = f"{self._player_name(top)} is the top scorer with {runs} runs off {balls} balls"
-        if innings_label and not current_innings_only:
-            answer += f" ({innings_label})"
-        return answer + "."
+        leaders = [row["name"] for row in batters if rank(row) == rank(top)]
+        figures = f"{runs} runs off {balls} balls"
+        if len(leaders) > 1:
+            return f"{', '.join(leaders)} are tied as top scorers with {figures}."
+        scope = "" if current_innings_only else f" (innings {top['innings']})"
+        return f"{top['name']} is the top scorer with {figures}{scope}."
 
     def _answer_most_wickets(
-        self,
-        facts: dict[str, Any],
-        *,
-        current_innings_only: bool = False,
+        self, facts: dict[str, Any], *, current_innings_only: bool = False,
     ) -> str:
-        """Most wickets across every innings of the current game by default."""
-        bowlers = self._bowlers(facts, prefer_current=current_innings_only)
+        bowlers = self._cards(facts, "bowlers", current_innings_only)
         if not bowlers:
             return "No bowling figures are available yet."
 
-        # Prefer bowlers who actually bowled over empty placeholder cards.
-        active = [
-            row
-            for row in bowlers
-            if self._numeric(row, "wickets") > 0
-            or self._numeric(row, "legal_balls", "balls") > 0
-        ]
-        pool = active or bowlers
+        def rank(row: dict[str, Any]) -> tuple[int, float, int]:
+            return row["wickets"], -row["economy"], -row["runs"]
 
-        best = max(self._numeric(row, "wickets") for row in pool)
-        if best <= 0:
+        top = max(bowlers, key=rank)
+        wickets = top["wickets"]
+        if wickets == 0:
             return "No wickets have been taken yet, so there is no leading wicket-taker."
-
-        leaders = [row for row in pool if self._numeric(row, "wickets") == best]
-        # Tie-break on the cheaper spell (economy, then runs conceded).
-        leaders.sort(
-            key=lambda row: (
-                self._numeric(row, "economy", default=float("inf")),
-                self._numeric(row, "runs", "runs_conceded", default=float("inf")),
-            )
-        )
-
-        wickets = int(best)
+        leaders = [row["name"] for row in bowlers if rank(row) == rank(top)]
         label = "wicket" if wickets == 1 else "wickets"
-        top = leaders[0]
-        conceded = int(self._numeric(top, "runs", "runs_conceded"))
-        innings_label = self._innings_label(top)
-
-        # True ties: same wickets AND same runs conceded.
-        tied = [
-            row
-            for row in leaders[1:]
-            if self._numeric(row, "runs", "runs_conceded") == conceded
-        ]
-        if tied:
-            names = ", ".join(
-                f"{self._player_name(row)} ({wickets} {label}, "
-                f"{int(self._numeric(row, 'runs', 'runs_conceded'))} runs conceded)"
-                for row in [top, *tied]
-            )
-            return f"{names} are tied for the most wickets."
-
-        answer = (
-            f"{self._player_name(top)} has the most wickets with {wickets} {label}, "
-            f"conceding {conceded} runs"
+        if len(leaders) > 1:
+            return f"{', '.join(leaders)} are tied for the most wickets with {wickets} each."
+        scope = "" if current_innings_only else f" (innings {top['innings']})"
+        return (
+            f"{top['name']} has the most wickets with {wickets} {label}, "
+            f"conceding {top['runs']} runs{scope}."
         )
-        if innings_label and not current_innings_only:
-            answer += f" ({innings_label})"
-        return answer + "."
 
     def _answer_current_score(self, facts: dict[str, Any]) -> str:
-        board = self._current_scoreboard(facts)
-        meta = self._match_meta(facts)
-        batting = board.get("batting_team") or meta.get("team_a") or "The batting side"
-        runs = int(self._numeric(board, "runs"))
-        wickets = int(self._numeric(board, "wickets"))
-        overs = board.get("overs")
-        if overs is None:
-            legal = int(self._numeric(board, "legal_balls"))
-            overs = f"{legal // 6}.{legal % 6}"
-        innings = board.get("innings") or facts.get("current_innings") or 1
-        return f"{batting} are {runs}/{wickets} after {overs} overs in innings {innings}."
+        innings = facts["current_innings"]
+        board = facts["scoreboards"][str(innings)]
+        return (
+            f"{board['batting_team']} are {board['runs']}/{board['wickets']} "
+            f"after {board['overs']} overs in innings {innings}."
+        )
 
     def _answer_run_rate(self, facts: dict[str, Any]) -> str:
-        board = self._current_scoreboard(facts)
-        rate = board.get("run_rate")
-        if rate is None:
-            runs = self._numeric(board, "runs")
-            legal = self._numeric(board, "legal_balls")
-            rate = round(runs * 6 / legal, 2) if legal else 0.0
-        batting = board.get("batting_team") or "The batting side"
-        extra = ""
-        if board.get("required_run_rate") is not None:
-            extra = f" Required run rate is {board.get('required_run_rate')}."
-        return f"{batting} are scoring at {rate} runs per over.{extra}"
+        board = facts["scoreboards"][str(facts["current_innings"])]
+        answer = f"{board['batting_team']} are scoring at {board['run_rate']} runs per over."
+        if board["required_run_rate"] is not None:
+            answer += f" Required run rate is {board['required_run_rate']}."
+        return answer
 
     def _extract_over_num(self, normalized_q: str) -> int | None:
         match = re.search(r"\bover\s*(\d+)\b", normalized_q)
@@ -1278,68 +990,16 @@ class AIService:
             return int(match.group(1))
         return None
 
-    def _over_totals(self, facts: dict[str, Any]) -> list[dict[str, Any]]:
-        raw = facts.get("over_totals")
-        rows = self._as_records(raw)
-        normalized = []
-        for row in rows:
-            item = dict(row)
-            item.setdefault("over_num", item.get("over"))
-            normalized.append(item)
-        return normalized
-
-    def _answer_over_runs(self, facts: dict[str, Any], over_num: int | None) -> str:
-        if over_num is None:
-            return "Please specify which over you want the run total for."
-        current = facts.get("current_innings")
-        matches = []
-        for row in self._over_totals(facts):
-            try:
-                row_over = int(row.get("over_num") or row.get("over") or 0)
-            except (TypeError, ValueError):
-                continue
-            if row_over != int(over_num):
-                continue
-            if current is not None and row.get("innings") not in (None, current):
-                # Prefer current innings, but keep other innings as fallback.
-                matches.append(row)
-                continue
-            matches.append(row)
-        if not matches:
-            return f"No deliveries have been recorded for over {over_num} yet."
-        preferred = [
-            row
-            for row in matches
-            if current is None or row.get("innings") in (None, current)
-        ] or matches
-        row = preferred[-1]
-        runs = int(self._numeric(row, "runs", "total", "over_runs"))
-        innings = row.get("innings")
-        if innings:
-            return f"Over {over_num} of innings {innings} produced {runs} runs."
-        return f"Over {over_num} produced {runs} runs."
-
-    def _known_player_names(self, facts: dict[str, Any]) -> list[str]:
-        names: list[str] = []
-        for row in self._batters(facts) + self._bowlers(facts):
-            name = self._player_name(row)
-            if name and name != "Unknown":
-                names.append(name)
-        return sorted(set(names), key=len, reverse=True)
-
-    def _player_in_facts(self, player: str, facts: dict[str, Any]) -> bool:
-        """True only when the named player appears in verified match facts."""
-        needle = (player or "").strip().lower()
-        if not needle:
-            return False
-        for name in self._known_player_names(facts):
-            lowered = name.lower()
-            if needle == lowered or needle in lowered or lowered in needle:
-                return True
-        return False
+    def _answer_over_runs(self, facts: dict[str, Any], over_num: int) -> str:
+        innings = facts["current_innings"]
+        for row in facts["over_totals"][str(innings)]:
+            if row["over"] == over_num:
+                return f"Over {over_num} of innings {innings} produced {row['runs']} runs."
+        return f"No deliveries have been recorded for over {over_num} in innings {innings} yet."
 
     def _match_player_name(self, normalized_q: str, facts: dict[str, Any]) -> str | None:
-        unique_names = self._known_player_names(facts)
+        names = {row["name"] for field in ("batters", "bowlers") for row in self._cards(facts, field)}
+        unique_names = sorted(names, key=len, reverse=True)
         for name in unique_names:
             if name.lower() in normalized_q:
                 return name
@@ -1354,182 +1014,35 @@ class AIService:
                 return next(iter(owners))
         return None
 
-    def _answer_player_stats(self, facts: dict[str, Any], player: str | None) -> str:
-        if not player:
-            return "I could not match that question to a player in this match."
-        needle = player.lower()
-        batting_rows = [
-            row
-            for row in self._batters(facts)
-            if needle in self._player_name(row).lower() or self._player_name(row).lower() in needle
-        ]
-        bowling_rows = [
-            row
-            for row in self._bowlers(facts)
-            if needle in self._player_name(row).lower() or self._player_name(row).lower() in needle
-        ]
-        batting = None
-        if batting_rows:
-            batting = {
-                "name": self._player_name(batting_rows[0]),
-                "runs": sum(int(self._numeric(row, "runs")) for row in batting_rows),
-                "balls": sum(int(self._numeric(row, "balls", "balls_faced")) for row in batting_rows),
-            }
-        bowling = None
-        if bowling_rows:
-            bowling = {
-                "name": self._player_name(bowling_rows[0]),
-                "wickets": sum(int(self._numeric(row, "wickets")) for row in bowling_rows),
-                "runs": sum(int(self._numeric(row, "runs", "runs_conceded")) for row in bowling_rows),
-            }
-        if batting is None and bowling is None:
-            return f"{player} does not appear in the verified figures for this match."
-        parts: list[str] = []
-        display = self._player_name(batting or bowling or {"name": player})
-        if batting is not None:
-            runs = int(self._numeric(batting, "runs"))
-            faced = batting.get("balls") or batting.get("balls_faced")
-            bit = f"{display} has scored {runs} runs"
-            if faced is not None:
-                bit += f" from {int(faced)} balls"
-            parts.append(bit)
-        if bowling is not None:
-            wickets = int(self._numeric(bowling, "wickets"))
-            conceded = bowling.get("runs") or bowling.get("runs_conceded")
-            bit = f"{display} has taken {wickets} wicket(s)"
-            if conceded is not None:
-                bit += f" and conceded {int(conceded)} runs"
-            parts.append(bit)
-        return ". ".join(parts) + "."
+    def _answer_player_stats(self, facts: dict[str, Any], player: str) -> str:
+        parts = []
+        for row in self._cards(facts, "batters"):
+            if row["name"] == player:
+                parts.append(f"{player} has scored {row['runs']} runs from {row['balls']} balls.")
+        for row in self._cards(facts, "bowlers"):
+            if row["name"] == player:
+                label = "wicket" if row["wickets"] == 1 else "wickets"
+                parts.append(f"{player} has taken {row['wickets']} {label} and conceded {row['runs']} runs.")
+        return " ".join(parts) or UNSUPPORTED_ANSWER
 
     def _answer_fall_of_wickets(self, facts: dict[str, Any]) -> str:
-        rows = self._as_records(
-            facts.get("fall_of_wickets"),
-            current_innings=facts.get("current_innings"),
-            prefer_current=True,
-        )
+        rows = facts["fall_of_wickets"][str(facts["current_innings"])]
         if not rows:
-            return "No wickets have fallen in this match yet."
-        bits = []
-        for index, row in enumerate(rows, start=1):
-            wicket_no = row.get("wicket") or row.get("wicket_number") or index
-            score = row.get("score") if row.get("score") is not None else row.get("runs")
-            batter = row.get("batter") or row.get("dismissed_batter") or row.get("name")
-            over = row.get("over") or row.get("overs")
-            piece = f"{wicket_no}"
-            if score is not None:
-                piece += f"-{score}"
-            if batter:
-                piece += f" ({batter}"
-                if over:
-                    piece += f", {over}"
-                piece += ")"
-            bits.append(piece)
-        return "Fall of wickets: " + ", ".join(bits) + "."
+            return "No wickets have fallen in this innings yet."
+        return "Fall of wickets: " + ", ".join(
+            f"{row['wicket']}-{row['runs']} ({row['batter']}, {row['overs']})"
+            for row in rows
+        ) + "."
 
-    def _answer_boundaries(self, facts: dict[str, Any], balls: list[Any]) -> str:
-        fours = 0
-        sixes = 0
-        found = False
-        for row in self._batters(facts):
-            if row.get("fours") is not None or row.get("sixes") is not None:
-                found = True
-                fours += int(self._numeric(row, "fours"))
-                sixes += int(self._numeric(row, "sixes"))
-        if not found:
-            for ball in balls:
-                extra_type = getattr(ball, "extra_type", None) or "none"
-                runs = int(getattr(ball, "runs_off_bat", 0) or 0)
-                if extra_type in ("wide",):
-                    continue
-                if runs == 4:
-                    fours += 1
-                elif runs == 6:
-                    sixes += 1
+    def _answer_boundaries(self, facts: dict[str, Any]) -> str:
+        batters = self._cards(facts, "batters")
+        fours = sum(row["fours"] for row in batters)
+        sixes = sum(row["sixes"] for row in batters)
         total = fours + sixes
         four_label = "four" if fours == 1 else "fours"
         six_label = "six" if sixes == 1 else "sixes"
         boundary_label = "boundary" if total == 1 else "boundaries"
         return f"This match has {total} {boundary_label}: {fours} {four_label} and {sixes} {six_label}."
-
-    def _compact_facts(self, facts: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "match": facts.get("match"),
-            "game_id": facts.get("game_id"),
-            "current_innings": facts.get("current_innings"),
-            "scoreboards": facts.get("scoreboards") or facts.get("scoreboard"),
-            "batters": facts.get("batters"),
-            "bowlers": facts.get("bowlers"),
-            "over_totals": facts.get("over_totals"),
-            "fall_of_wickets": facts.get("fall_of_wickets"),
-            "recent_balls": facts.get("recent_balls"),
-        }
-
-    @staticmethod
-    def _numbers_in(value: Any) -> set[str]:
-        """Collect every numeric literal present in a facts structure."""
-        found: set[str] = set()
-
-        def walk(node: Any) -> None:
-            if isinstance(node, dict):
-                for item in node.values():
-                    walk(item)
-            elif isinstance(node, (list, tuple)):
-                for item in node:
-                    walk(item)
-            elif isinstance(node, bool):
-                return
-            elif isinstance(node, (int, float)):
-                found.add(str(int(node)) if float(node).is_integer() else str(node))
-            elif isinstance(node, str):
-                for token in re.findall(r"\d+(?:\.\d+)?", node):
-                    found.add(token)
-
-        walk(value)
-        return found
-
-    def _ground_general_answer(
-        self,
-        answer: str,
-        facts: dict[str, Any],
-    ) -> str:
-        """Reject an LLM answer that cites numbers absent from verified facts."""
-        allowed = self._numbers_in(self._compact_facts(facts))
-        allowed.update({str(int(n)) for n in allowed if re.fullmatch(r"\d+\.0", n)})
-        allowed.update({"1", "2", "3", "4", "5", "6", "10"})  # cricket constants
-        for token in re.findall(r"\d+(?:\.\d+)?", answer):
-            if token not in allowed:
-                logger.info("General answer rejected: ungrounded number %s", token)
-                return UNSUPPORTED_ANSWER
-        return answer
-
-    async def _answer_general(self, facts: dict[str, Any], question: str) -> str:
-        compact = self._compact_facts(facts)
-        if not self.has_any_provider():
-            return self._answer_current_score(facts)
-
-        system = (
-            "You answer questions about a live cricket match using ONLY the verified facts JSON. "
-            "Do not invent numbers, players, shot types, weather, career stats, or future outcomes. "
-            "If the facts do not contain the answer, reply exactly: "
-            f"{UNSUPPORTED_ANSWER} "
-            "Keep the answer to one or two sentences. Use only numbers that appear in the facts."
-        )
-        user = json.dumps({"question": question, "facts": compact}, default=str)
-        text = await self.complete(
-            purpose="ask",
-            system=system,
-            user=user,
-            timeout=TIMEOUT_ASK,
-            temperature=0.0,
-            max_tokens=180,
-        )
-        cleaned = _clean_model_text(text)
-        if not cleaned:
-            return self._answer_current_score(facts)
-        if UNSUPPORTED_ANSWER.lower() in cleaned.lower():
-            return UNSUPPORTED_ANSWER
-        return self._ground_general_answer(cleaned, facts)
 
 
 ai_service = AIService()
