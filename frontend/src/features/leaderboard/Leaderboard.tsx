@@ -20,14 +20,14 @@ export function Leaderboard() {
   return (
     <section
       aria-labelledby="leaderboard-heading"
-      className="flex flex-col rounded-2xl bg-charcoal-800 p-4 lg:h-full lg:min-h-0"
+      className="flex flex-col rounded-xl bg-charcoal-800 p-3 lg:min-h-0 lg:flex-1 lg:overflow-y-auto"
     >
       <div className="shrink-0">
         <h2 id="leaderboard-heading" className="heading-6">
           Leaderboard
         </h2>
         <p className="body-6 mt-1 text-slate-400">
-          Exact hits score 10, adjacent buckets score 3.
+          10 points for an exact pick, 3 for one range off.
         </p>
       </div>
 
@@ -47,7 +47,7 @@ export function Leaderboard() {
 
       {!query.isLoading && entries.length === 0 && !query.isError && (
         <p className="body-6 mt-4 rounded-xl bg-charcoal-900 px-4 py-6 text-center text-slate-400">
-          No predictions scored yet. Be the first on the board.
+          No predictions scored yet.
         </p>
       )}
 
@@ -65,7 +65,7 @@ export function Leaderboard() {
                 <div className="min-w-0">
                   <p className="title-4 truncate">{entry.name}</p>
                   <p className="caption-5 text-slate-400">
-                    {entry.exact_hits} exact · {entry.predictions_count} predictions
+                    {entry.exact_hits} exact · {entry.predictions_count} prediction{entry.predictions_count === 1 ? "" : "s"}
                   </p>
                 </div>
               </div>
