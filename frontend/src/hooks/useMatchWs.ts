@@ -1,286 +1,116 @@
-import { useEffect, useRef } from "react";
-import { getBalls, getMatches } from "../api/client";
+import { useEffect } from "react";
+import { getCurrentGame } from "../api/client";
 import { loadSnapshot } from "../offline/storage";
-import { catchUpSince, useMatchStore } from "../stores/matchStore";
-import type { BallEvent, ChatMessage, LeaderboardEntry, WsMessage } from "../types";
-
-const BACKOFF_MS = [500, 1000, 2000, 5000];
-const CATCH_UP_DEBOUNCE_MS = 400;
-const CATCH_UP_MAX_ATTEMPTS = 4;
-
-/**
- * Same-origin WebSocket URL. In dev, Vite proxies `/ws` to the API; in Docker,
- * nginx proxies it. Never hardcode `localhost` — a phone on the LAN must hit
- * the host it actually loaded the page from.
- */
-function wsUrl(matchId: string, since: number): string {
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${window.location.host}/ws?matchId=${encodeURIComponent(matchId)}&since=${since}`;
-}
-
-function backoffDelay(attempt: number): number {
-  const base = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
-  const jitter = base * 0.25 * Math.random();
-  return base + jitter;
-}
-
-function parseMessage(raw: string): WsMessage | null {
-  try {
-    return JSON.parse(raw) as WsMessage;
-  } catch {
-    return null;
-  }
-}
+import { useMatchStore } from "../stores/matchStore";
+import type { WsMessage } from "../types";
 
 export function useMatchWs(matchId: string): void {
-  const attemptRef = useRef(0);
-  const socketRef = useRef<WebSocket | null>(null);
-  const timerRef = useRef<number | null>(null);
-  const catchUpTimerRef = useRef<number | null>(null);
-  const catchUpAttemptsRef = useRef(0);
-  const closedRef = useRef(false);
-
   useEffect(() => {
-    closedRef.current = false;
     const store = useMatchStore.getState;
-    store().setMatchId(matchId);
+    const controller = new AbortController();
+    let socket: WebSocket | undefined;
+    let timer: number | undefined;
+    let attempts = 0;
+    let ready = false;
+    let loading = false;
 
-    const clearTimer = () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-
-    const clearCatchUpTimer = () => {
-      if (catchUpTimerRef.current !== null) {
-        window.clearTimeout(catchUpTimerRef.current);
-        catchUpTimerRef.current = null;
-      }
-    };
-
-    const closeSocket = () => {
-      if (socketRef.current) {
-        socketRef.current.onopen = null;
-        socketRef.current.onclose = null;
-        socketRef.current.onerror = null;
-        socketRef.current.onmessage = null;
-        socketRef.current.close();
-        socketRef.current = null;
-      }
-    };
-
-    /**
-     * Background gap repair. Asks the REST snapshot endpoint for everything
-     * after the first hole in the local feed so a dropped frame can never leave
-     * the scoreboard permanently stale.
-     */
-    const runCatchUp = async () => {
-      if (closedRef.current) return;
-      const current = store();
-      const since = catchUpSince(current.balls, current.lastSeq) ?? current.lastSeq;
-      current.setSyncing(true);
-      try {
-        const snapshot = await getBalls(matchId, Math.max(0, since));
-        if (closedRef.current) return;
-        store().applyCatchUp({
-          balls: snapshot.balls ?? [],
-          lastSeq: snapshot.last_seq ?? snapshot.scoreboard?.last_seq ?? 0,
-          scoreboard: snapshot.scoreboard ?? null,
-          predictionWindow: snapshot.prediction_window ?? null,
-        });
-        if (!store().isSyncing) {
-          catchUpAttemptsRef.current = 0;
-        }
-      } catch {
-        /* keep the flag up; the next scheduled pass retries */
-      }
-    };
-
-    const scheduleCatchUp = (immediate = false) => {
-      if (closedRef.current) return;
-      if (catchUpAttemptsRef.current >= CATCH_UP_MAX_ATTEMPTS) return;
-      clearCatchUpTimer();
-      const delay = immediate ? 0 : CATCH_UP_DEBOUNCE_MS * 2 ** catchUpAttemptsRef.current;
-      catchUpTimerRef.current = window.setTimeout(() => {
-        catchUpTimerRef.current = null;
-        catchUpAttemptsRef.current += 1;
-        void runCatchUp().then(() => {
-          if (store().isSyncing) scheduleCatchUp();
-        });
-      }, delay);
-    };
-
-    const scheduleReconnect = () => {
-      if (closedRef.current) return;
-      if (!navigator.onLine) {
-        store().setConnectionStatus("offline");
-        return;
-      }
+    function retry() {
+      if (controller.signal.aborted || !navigator.onLine) return;
       store().setConnectionStatus("reconnecting");
-      const delay = backoffDelay(attemptRef.current);
-      attemptRef.current += 1;
-      clearTimer();
-      timerRef.current = window.setTimeout(() => {
-        connect();
-      }, delay);
-    };
+      timer = window.setTimeout(connect, Math.min(500 * 2 ** attempts++, 5000));
+    }
 
-    const handleMessage = (event: MessageEvent<string>) => {
-      const message = parseMessage(event.data);
-      if (!message || typeof message !== "object" || !("type" in message)) return;
-
-      if (message.type === "ball") {
-        const ball = message as BallEvent & { type: "ball" };
-        const before = store();
-        const wasNewest = ball.seq >= before.lastSeq;
-        const hadGap = before.lastSeq > 0 && ball.seq > before.lastSeq + 1;
-        store().applyBall(ball);
-        const after = store();
-        // Live tail is contiguous again -> the catch-up repair worked.
-        if (wasNewest && !hadGap && !after.isSyncing) {
-          catchUpAttemptsRef.current = 0;
+    async function connect() {
+      if (loading || socket || controller.signal.aborted || !navigator.onLine) return;
+      window.clearTimeout(timer);
+      store().setConnectionStatus("reconnecting");
+      if (!ready) {
+        loading = true;
+        try {
+          const data = await getCurrentGame(matchId, controller.signal);
+          if (controller.signal.aborted || !navigator.onLine) return;
+          store().hydrateSnapshot({
+            matchId,
+            scoreboard: { ...data.scoreboard, result_text: data.result_text },
+            predictionWindow: data.prediction_window,
+            balls: data.balls.reverse(),
+            updatedAt: new Date().toISOString(),
+          }, false);
+          ready = true;
+        } catch {
+          retry();
+          return;
+        } finally {
+          loading = false;
         }
-        if (hadGap || after.isSyncing) {
-          scheduleCatchUp();
-        }
-        return;
-      }
-      if (message.type === "commentary") {
-        store().applyCommentary(message.seq, message.commentary);
-        return;
-      }
-      if (message.type === "chat") {
-        const chat = message as ChatMessage & { type: "chat" };
-        store().addChatMessage({
-          id: chat.id,
-          match_id: chat.match_id,
-          user_id: chat.user_id,
-          user_name: chat.user_name,
-          text: chat.text,
-          created_at: chat.created_at,
-        });
-        return;
-      }
-      if (message.type === "leaderboard") {
-        store().setLeaderboard((message.leaderboard ?? []) as LeaderboardEntry[]);
-      }
-    };
-
-    const connect = () => {
-      if (closedRef.current) return;
-      if (!navigator.onLine) {
-        store().setConnectionStatus("offline");
-        return;
       }
 
-      closeSocket();
-      const since = store().lastSeq;
-      const socket = new WebSocket(wsUrl(matchId, since));
-      socketRef.current = socket;
-
-      socket.onopen = () => {
-        attemptRef.current = 0;
-        catchUpAttemptsRef.current = 0;
+      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const since = store().scoreboard?.last_seq ?? 0;
+      const ws = new WebSocket(
+        `${protocol}//${location.host}/ws?matchId=${encodeURIComponent(matchId)}&since=${since}`,
+      );
+      socket = ws;
+      ws.onopen = () => {
+        if (socket !== ws) return;
+        attempts = 0;
         store().setConnectionStatus("live");
-        // Reconnect catch-up: the replay covers `since`, this closes any hole
-        // left by frames dropped before the socket died.
-        if (since > 0) scheduleCatchUp(true);
       };
-
-      socket.onmessage = handleMessage;
-
-      socket.onerror = () => {
-        socket.close();
+      ws.onclose = () => {
+        if (socket !== ws) return;
+        socket = undefined;
+        retry();
       };
-
-      socket.onclose = () => {
-        if (closedRef.current) return;
-        if (socketRef.current === socket) {
-          socketRef.current = null;
+      ws.onmessage = ({ data }) => {
+        if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
+        let message: WsMessage;
+        try {
+          message = JSON.parse(data);
+        } catch {
+          return;
         }
-        scheduleReconnect();
+        switch (message?.type) {
+          case "ball":
+            if (!Number.isSafeInteger(message.seq) || message.scoreboard?.last_seq !== message.seq
+              || message.prediction_window?.game_id !== message.game_id) return;
+            store().applyBall(message);
+            if (store().isSyncing) ws.close();
+            return;
+          case "commentary":
+            return store().applyCommentary(message.seq, message.commentary);
+          case "chat":
+            return store().addChatMessage(message);
+          case "leaderboard":
+            return store().setLeaderboard(message.leaderboard);
+          default:
+            message satisfies never;
+        }
       };
-    };
+    }
 
-    const hydrate = async () => {
-      store().setConnectionStatus(navigator.onLine ? "reconnecting" : "offline");
-      store().setSyncing(navigator.onLine);
-      try {
-        const [snapshot, matches] = await Promise.all([
-          getBalls(matchId, 0),
-          getMatches().catch(() => []),
-        ]);
-        const match = matches.find((item) => item.id === matchId) ?? matches[0];
-        store().hydrateSnapshot({
-          scoreboard: snapshot.scoreboard ?? match?.scoreboard ?? null,
-          predictionWindow: snapshot.prediction_window ?? match?.prediction_window ?? null,
-          balls: snapshot.balls ?? [],
-          lastSeq: snapshot.last_seq ?? snapshot.scoreboard?.last_seq ?? 0,
-          fromCache: false,
-        });
-        catchUpAttemptsRef.current = 0;
-      } catch {
-        const cached = await loadSnapshot(matchId).catch(() => null);
-        if (cached) {
-          store().hydrateSnapshot({
-            scoreboard: cached.scoreboard,
-            predictionWindow: cached.predictionWindow,
-            balls: cached.balls,
-            lastSeq: cached.lastSeq,
-            updatedAt: cached.updatedAt,
-            fromCache: true,
-          });
-        }
-        if (!cached) {
-          store().hydrateSnapshot({
-            scoreboard: null,
-            predictionWindow: null,
-            balls: [],
-            lastSeq: 0,
-            fromCache: !navigator.onLine,
-          });
-        }
-        store().setSyncing(false);
-        if (!navigator.onLine) {
-          store().setConnectionStatus("offline");
-        }
-      }
-
-      if (!closedRef.current && navigator.onLine) {
-        connect();
-      }
-    };
-
-    const onOnline = () => {
-      attemptRef.current = 0;
-      catchUpAttemptsRef.current = 0;
-      store().setConnectionStatus("reconnecting");
-      store().setSyncing(true);
-      clearTimer();
-      closeSocket();
-      connect();
-    };
-
-    const onOffline = () => {
-      clearTimer();
-      clearCatchUpTimer();
-      closeSocket();
-      store().setSyncing(false);
+    function disconnect() {
+      window.clearTimeout(timer);
+      socket?.close();
+      socket = undefined;
       store().setConnectionStatus("offline");
-    };
+    }
 
-    window.addEventListener("online", onOnline);
-    window.addEventListener("offline", onOffline);
-    void hydrate();
+    window.addEventListener("online", connect);
+    window.addEventListener("offline", disconnect);
+    if (!navigator.onLine) disconnect();
+    // Read the last score in parallel. A slow cache must never replace a live score.
+    void loadSnapshot(matchId).then(cached => {
+      if (cached && !ready && !controller.signal.aborted) store().hydrateSnapshot(cached, true);
+    }).catch(() => {});
+    void connect();
 
     return () => {
-      closedRef.current = true;
-      clearTimer();
-      clearCatchUpTimer();
-      closeSocket();
-      window.removeEventListener("online", onOnline);
-      window.removeEventListener("offline", onOffline);
+      controller.abort();
+      window.removeEventListener("online", connect);
+      window.removeEventListener("offline", disconnect);
+      window.clearTimeout(timer);
+      socket?.close();
+      socket = undefined;
     };
   }, [matchId]);
 }

@@ -21,24 +21,17 @@ export interface Scoreboard {
   overs: string;
   run_rate: number;
   target: number | null;
-  rrr: number | null;
+  required_run_rate: number | null;
+  required_runs: number | null;
   last_seq: number;
-  game_id?: number;
-  innings?: number;
-  batting_team?: string;
-  bowling_team?: string;
-  team_a?: string;
-  team_b?: string;
-  striker?: string | null;
-  non_striker?: string | null;
-  bowler?: string | null;
-  striker_runs?: number;
-  striker_balls?: number;
-  non_striker_runs?: number;
-  non_striker_balls?: number;
-  bowler_figures?: string;
-  last_six?: string[];
-  status?: string;
+  game_id: number;
+  innings: number;
+  batting_team: string;
+  bowling_team: string;
+  striker: string | null;
+  non_striker: string | null;
+  bowler: string | null;
+  last_six: string[];
   result_text?: string | null;
 }
 
@@ -50,7 +43,6 @@ export interface PredictionWindow {
 }
 
 export interface BallEvent {
-  type?: "ball";
   id?: number;
   match_id?: string;
   game_id: number;
@@ -70,22 +62,13 @@ export interface BallEvent {
   bowler: string;
   commentary: string | null;
   created_at?: string;
-  scoreboard?: Scoreboard;
-  prediction_window?: PredictionWindow;
 }
 
-export interface MatchSummary {
-  id: string;
-  title: string;
-  team_a: string;
-  team_b: string;
-  status: "live" | "completed" | string;
-  overs_limit: number;
-  game_id: number;
-  current_game_id?: number;
-  last_seq: number;
+export interface LiveBall extends BallEvent {
+  type: "ball";
   scoreboard: Scoreboard;
   prediction_window: PredictionWindow;
+  result_text?: string | null;
 }
 
 export interface LeaderboardEntry {
@@ -114,7 +97,8 @@ export interface BallsSnapshot {
   balls: BallEvent[];
   last_seq: number;
   scoreboard: Scoreboard;
-  prediction_window?: PredictionWindow;
+  prediction_window: PredictionWindow;
+  result_text: string | null;
 }
 
 export interface MatchSnapshot {
@@ -122,7 +106,6 @@ export interface MatchSnapshot {
   scoreboard: Scoreboard | null;
   predictionWindow: PredictionWindow | null;
   balls: BallEvent[];
-  lastSeq: number;
   updatedAt: string;
 }
 
@@ -142,7 +125,7 @@ export interface LeaderboardEvent {
 }
 
 export type WsMessage =
-  | (BallEvent & { type: "ball" })
+  | LiveBall
   | CommentaryEvent
   | ChatEvent
   | LeaderboardEvent;

@@ -3,6 +3,15 @@
 @tailwind utilities;
 
 @layer base {
+  html {
+    color-scheme: dark;
+    scrollbar-color: #64748b transparent;
+  }
+
+  .overflow-y-auto {
+    scrollbar-width: thin;
+  }
+
   html,
   body,
   #root {

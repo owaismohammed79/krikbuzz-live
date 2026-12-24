@@ -3,7 +3,6 @@ import type {
   BallsSnapshot,
   ChatMessage,
   LeaderboardEntry,
-  MatchSummary,
   PredictionBucket,
   User,
 } from "../types";
@@ -145,14 +144,10 @@ export async function login(payload: {
   });
 }
 
-export async function getMatches(): Promise<MatchSummary[]> {
-  const data = await request<{ matches: MatchSummary[] } | MatchSummary[]>("/api/matches");
-  return Array.isArray(data) ? data : data.matches;
-}
-
-export async function getBalls(matchId: string, since = 0): Promise<BallsSnapshot> {
+export function getCurrentGame(matchId: string, signal: AbortSignal): Promise<BallsSnapshot> {
   return request<BallsSnapshot>(
-    `/api/matches/${encodeURIComponent(matchId)}/balls?since=${since}`,
+    `/api/matches/${encodeURIComponent(matchId)}/balls?current=true`,
+    { signal },
   );
 }
 
