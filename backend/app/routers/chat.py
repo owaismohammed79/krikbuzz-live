@@ -61,7 +61,7 @@ async def post_chat(
     text = (body.text or "").strip()
     if not text or len(text) > 500:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Chat text must be between 1 and 500 characters",
         )
 
@@ -79,7 +79,7 @@ async def post_chat(
     allowed_by_moderation, reason = await ai_service.moderate_chat_text(text)
     if not allowed_by_moderation:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=reason or "Message blocked by moderation",
         )
 
