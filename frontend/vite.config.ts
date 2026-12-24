@@ -28,17 +28,6 @@ export default defineConfig({
       workbox: {
         globPatterns: ["**/*.{js,css,html,svg,ico,png,woff2}"],
         navigateFallback: "/index.html",
-        runtimeCaching: [
-          {
-            urlPattern: ({ url }) => url.href.includes("/api/"),
-            handler: "NetworkFirst",
-            options: {
-              cacheName: "krikbuzz-api",
-              networkTimeoutSeconds: 4,
-              expiration: { maxEntries: 32, maxAgeSeconds: 60 * 60 },
-            },
-          },
-        ],
       },
     }),
   ],
