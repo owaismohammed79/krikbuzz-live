@@ -1,11 +1,4 @@
-import {
-  FormEvent,
-  KeyboardEvent,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Send } from "lucide-react";
 import { ApiError, getChat, sendChat } from "../../api/client";
@@ -27,7 +20,6 @@ export function FanChat() {
   const [secondsLeft, setSecondsLeft] = useState(0);
 
   const inputRef = useRef<HTMLInputElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
 
   const query = useQuery({
     queryKey: ["chat", matchId],
@@ -61,14 +53,8 @@ export function FanChat() {
 
   const cooldown = secondsLeft;
 
-  // Keep the newest message in view.
-  useEffect(() => {
-    const node = listRef.current;
-    if (!node) return;
-    node.scrollTop = node.scrollHeight;
-  }, [messages]);
-
-  const send = useCallback(async () => {
+  const onSubmit = async (event: FormEvent) => {
+    event.preventDefault();
     if (!user) {
       setError("Sign in to join the chat.");
       inputRef.current?.focus();
@@ -77,13 +63,14 @@ export function FanChat() {
     const trimmed = text.trim();
     if (!trimmed || sending || cooldown > 0) return;
 
+    inputRef.current?.focus();
     setSending(true);
     setError(null);
     try {
       const message = await sendChat(matchId, trimmed);
       // Only append after the server accepted it — never optimistically.
       if (message?.id) addChatMessage(message);
-      setText("");
+      setText((draft) => draft === text ? "" : draft);
       setCooldownUntil(0);
     } catch (err) {
       if (err instanceof ApiError && err.status === 429) {
@@ -100,21 +87,6 @@ export function FanChat() {
       }
     } finally {
       setSending(false);
-      // Keep the caret in the box so fans can keep typing.
-      inputRef.current?.focus();
-    }
-  }, [addChatMessage, cooldown, matchId, sending, text, user]);
-
-  const onSubmit = (event: FormEvent) => {
-    event.preventDefault();
-    void send();
-  };
-
-  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    // Enter sends; Shift+Enter is reserved for a newline-ish escape hatch.
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      void send();
     }
   };
 
@@ -123,39 +95,28 @@ export function FanChat() {
   return (
     <section
       aria-labelledby="chat-heading"
-      className="flex h-full min-h-0 flex-col rounded-2xl bg-charcoal-800 p-4"
+      className="flex h-full min-h-0 flex-col rounded-xl bg-charcoal-800 p-3"
     >
       <div className="shrink-0">
         <h2 id="chat-heading" className="heading-6">
           Fan chat
         </h2>
-        <p className="body-6 mt-1 text-slate-400">
-          Keep it civil. Abuse is blocked automatically.
-        </p>
       </div>
 
-      <div
-        ref={listRef}
-        className="mt-3 min-h-0 flex-1 space-y-2 overflow-y-auto rounded-xl bg-charcoal-900 p-3 scrollbar-none"
-      >
-        {query.isLoading && messages.length === 0 && (
-          <div className="space-y-2" aria-hidden="true">
-            {Array.from({ length: 4 }).map((_, index) => (
-              <div key={index} className="h-12 animate-pulse rounded-lg bg-slate-800" />
-            ))}
-          </div>
-        )}
-        {!query.isLoading && messages.length === 0 && (
-          <p className="body-6 py-8 text-center text-slate-500">
-            No messages yet. Start the conversation.
-          </p>
-        )}
-        {messages.map((message) => (
-          <article key={message.id} className="rounded-lg bg-slate-800/70 px-3 py-2">
-            <p className="caption-4 text-emerald-300">{message.user_name}</p>
-            <p className="body-6 mt-1 break-words text-slate-100">{message.text}</p>
-          </article>
-        ))}
+      <div className="mt-2 flex min-h-0 flex-1 flex-col-reverse overflow-y-auto rounded-lg bg-charcoal-900 px-3">
+        <div className="shrink-0 space-y-2 py-3">
+          {!messages.length && (
+            <p className="body-6 text-center text-slate-400">
+              {query.isError ? "Could not load chat history." : query.isLoading ? "Loading chat…" : "No messages yet."}
+            </p>
+          )}
+          {messages.map((message) => (
+            <article key={message.id} className="body-6 break-words">
+              <span className="mr-2 font-medium text-emerald-300">{message.user_name}</span>
+              {message.text}
+            </article>
+          ))}
+        </div>
       </div>
 
       <div className="shrink-0">
@@ -166,7 +127,7 @@ export function FanChat() {
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             <p className="body-6">
-              Slow down! Limit is 5 messages per 10s. Try again in{" "}
+              5 messages per 10s. Try again in{" "}
               <span className="font-semibold tabular-nums">{cooldown}s</span>.
             </p>
           </div>
@@ -190,21 +151,20 @@ export function FanChat() {
             ref={inputRef}
             value={text}
             onChange={(event) => setText(event.target.value)}
-            onKeyDown={onKeyDown}
             maxLength={500}
             placeholder={
-              !user ? "Sign in to chat" : cooldown > 0 ? `Wait ${cooldown}s…` : "Message the stands"
+              !user ? "Sign in to chat" : cooldown > 0 ? `Wait ${cooldown}s…` : "Write a message"
             }
             disabled={!user}
             autoComplete="off"
             enterKeyHint="send"
-            className="body-6 min-w-0 flex-1 rounded-lg border border-slate-700 bg-charcoal-900 px-3 py-2 text-slate-100 disabled:opacity-60"
+            className="min-w-0 flex-1 lg:text-sm rounded-lg border border-slate-700 bg-charcoal-900 px-3 py-2 text-slate-100 disabled:opacity-60"
           />
           <button
             type="submit"
             disabled={locked || text.trim().length === 0}
             aria-label="Send message"
-            className="button-sm inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-charcoal-900 disabled:opacity-50"
+            className="button-sm inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-charcoal-900 disabled:opacity-50"
           >
             <Send className="h-4 w-4" aria-hidden="true" />
             <span className="hidden sm:inline">Send</span>
