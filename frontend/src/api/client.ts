@@ -167,25 +167,25 @@ export async function submitPrediction(
 }
 
 export async function getLeaderboard(matchId: string): Promise<LeaderboardEntry[]> {
-  const data = await request<{ leaderboard: LeaderboardEntry[] } | LeaderboardEntry[]>(
+  const data = await request<{ leaderboard: LeaderboardEntry[] }>(
     `/api/matches/${encodeURIComponent(matchId)}/leaderboard`,
   );
-  return Array.isArray(data) ? data : data.leaderboard;
+  return data.leaderboard;
 }
 
 export async function getChat(matchId: string): Promise<ChatMessage[]> {
-  const data = await request<
-    { messages?: ChatMessage[]; chat?: ChatMessage[] } | ChatMessage[]
-  >(`/api/matches/${encodeURIComponent(matchId)}/chat`);
-  if (Array.isArray(data)) return data;
-  return data.messages ?? data.chat ?? [];
+  const data = await request<{ messages: ChatMessage[] }>(
+    `/api/matches/${encodeURIComponent(matchId)}/chat`,
+  );
+  return data.messages;
 }
 
 export async function sendChat(matchId: string, text: string): Promise<ChatMessage> {
-  return request<ChatMessage>(`/api/matches/${encodeURIComponent(matchId)}/chat`, {
-    method: "POST",
-    body: JSON.stringify({ text }),
-  });
+  const data = await request<{ message: ChatMessage }>(
+    `/api/matches/${encodeURIComponent(matchId)}/chat`,
+    { method: "POST", body: JSON.stringify({ text }) },
+  );
+  return data.message;
 }
 
 export async function askMatch(matchId: string, question: string): Promise<string> {
