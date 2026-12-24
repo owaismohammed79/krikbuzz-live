@@ -258,41 +258,24 @@ def local_abuse_prefilter(text: str) -> bool:
 
 
 def factual_commentary_fallback(ball_data: dict[str, Any]) -> str:
-    over_num = ball_data.get("over_num", "?")
-    ball_in_over = ball_data.get("ball_in_over", "?")
-    striker = ball_data.get("striker") or "The batter"
-    bowler = ball_data.get("bowler") or "the bowler"
     runs = int(ball_data.get("runs_off_bat") or 0)
     extras = int(ball_data.get("extras") or 0)
-    extra_type = (ball_data.get("extra_type") or "none").lower()
-    is_wicket = bool(ball_data.get("is_wicket"))
-    wicket_type = ball_data.get("wicket_type")
-    dismissed = ball_data.get("dismissed_batter")
-
-    parts = [f"{over_num}.{ball_in_over}: {striker} faces {bowler}."]
-    if extra_type and extra_type != "none":
-        extra_label = {
-            "wide": "wide",
-            "noball": "no-ball",
-            "bye": "bye",
-            "legbye": "leg-bye",
-        }.get(extra_type, extra_type)
-        parts.append(f"{extra_label.capitalize()} for {extras} extra(s).")
-        if runs:
-            parts.append(f"{runs} run(s) off the bat.")
-    elif runs == 0:
-        parts.append("No run off the bat.")
-    elif runs == 1:
-        parts.append("1 run off the bat.")
-    else:
-        parts.append(f"{runs} runs off the bat.")
-
-    if is_wicket:
-        who = dismissed or striker
-        if wicket_type:
-            parts.append(f"Wicket: {who} is out ({wicket_type}).")
-        else:
-            parts.append(f"Wicket: {who} is out.")
+    kind = ball_data.get("extra_type")
+    parts = []
+    if kind in ("wide", "noball"):
+        label = "Wide" if kind == "wide" else "No-ball"
+        parts.append(f"{label} for {extras} extra{'s' if extras != 1 else ''}.")
+    elif kind in ("bye", "legbye"):
+        label = "bye" if kind == "bye" else "leg bye"
+        parts.append(f"{extras} {label}{'s' if extras != 1 else ''}.")
+    if runs:
+        parts.append(f"{runs} run{'s' if runs != 1 else ''} off the bat.")
+    if ball_data.get("is_wicket"):
+        who = ball_data.get("dismissed_batter") or ball_data.get("striker") or "The batter"
+        how = (ball_data.get("wicket_type") or "").replace("_", " ")
+        parts.append(f"{who} is out ({how})." if how else f"{who} is out.")
+    if not parts:
+        return "No run."
     return " ".join(parts)
 
 
