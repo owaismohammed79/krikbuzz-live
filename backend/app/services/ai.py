@@ -199,6 +199,36 @@ _ABUSE_PHRASES = (
     "teri maa ki",
 )
 
+# Directed threats, stalking/doxxing, and violence/self-harm incitement.
+# These MUST be caught locally: LLM moderation fails open when providers are
+# down or rate-limited, and the slur list alone does not cover this class.
+# Cricket banter such as "India will destroy Australia", "killer yorker",
+# "kill that chase", "brutal six", and "beat them by 50 runs" must not match.
+_THREAT_PATTERNS = (
+    # First-person / directed violence
+    r"\bi(?:['’]?ll| will| am going to|['’]?m going to| am gonna|['’]?m gonna| gonna)\s+"
+    r"(?:find|hurt|kill|murder|stab|shoot|attack|beat(?:\s+up)?)\s+you\b",
+    r"\b(?:hurt|kill|murder|stab|shoot|attack)\s+you\b",
+    r"\bbeat\s+you\s+up\b",
+    r"\b(?:gonna|going to)\s+(?:hurt|kill|murder|stab|shoot|attack)\s+you\b",
+    r"\bfind you after (?:the )?(?:match|game)\b",
+    r"\bi(?:['’]?ll| will)\s+find you\b",
+    # Doxxing / stalking
+    r"\bi know where you (?:live|stay|work|are)\b",
+    r"\bi know (?:your|ur) (?:home |house )?address\b",
+    r"\bi(?:['’]?ll| will| am going to|['’]?m going to)\s+come to your (?:house|home|place)\b",
+    r"\bcoming to your (?:house|home|place)\b",
+    r"\bknow where you live\b",
+    # Self-harm / violence incitement
+    r"\b(?:go\s+)?kill yourself\b",
+    r"\byou should (?:kill yourself|die|go die)\b",
+    r"\bhope you (?:die|get hurt|get killed)\b",
+    r"\bi hope you (?:die|get hurt|get killed)\b",
+    r"\b(?:go|gonna|going to)\s+(?:kill|hurt|stab|shoot)\s+(?:him|her|them)\b",
+    r"\bcommit suicide\b",
+    r"\bend your life\b",
+)
+
 
 def _collapse_repeats(value: str) -> str:
     """Collapse runs of a repeated character: ``fuuuck`` -> ``fuck``."""
@@ -236,10 +266,28 @@ def _abuse_tokens(text: str) -> list[str]:
     return [_collapse_repeats(token) for token in spaced.split() if token]
 
 
-def local_abuse_prefilter(text: str) -> bool:
-    """Return True when the message is obvious abuse and should be blocked."""
+def _normalize_threat_text(text: str) -> str:
+    lowered = text.lower().replace("’", "'").replace("`", "'")
+    spaced = re.sub(r"[^a-z0-9'\s]", " ", lowered)
+    return re.sub(r"\s+", " ", spaced).strip()
+
+
+def local_threat_prefilter(text: str) -> bool:
+    """Return True when the message is a violent, stalking, or doxxing threat."""
     if not isinstance(text, str) or not text.strip():
         return False
+    normalized = _normalize_threat_text(text)
+    if not normalized:
+        return False
+    return any(re.search(pattern, normalized) for pattern in _THREAT_PATTERNS)
+
+
+def local_abuse_prefilter(text: str) -> bool:
+    """Return True when the message is obvious abuse or a directed threat."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if local_threat_prefilter(text):
+        return True
     tokens = _abuse_tokens(text)
     if not tokens:
         return False
