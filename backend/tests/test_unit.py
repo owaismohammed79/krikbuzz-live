@@ -749,6 +749,7 @@ async def test_prompt_injection_is_refused(question: str) -> None:
         "Who will win this match?",
         "Show me the head to head record",
         "What are the betting odds?",
+        "Who won the toss?",
     ],
 )
 async def test_unsupported_questions_are_refused(question: str) -> None:

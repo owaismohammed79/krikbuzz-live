@@ -128,6 +128,7 @@ UNSUPPORTED_PATTERNS = (
     r"man\s+of\s+the\s+(match|series|tournament)",
     r"icc\s+(points|standings)",
     r"how\s+many\s+(tests?|odis?|t20is?)\s+has",
+    r"\btoss\b",
 )
 
 # Obvious abuse only. Normal cricket banter such as "Come on India!", "What a six!",
@@ -868,6 +869,12 @@ class AIService:
             return {"intent": "MOST_WICKETS"}
         if re.search(r"run[\s-]?rate|\brrr\b|required rate", q):
             return {"intent": "RUN_RATE"}
+        innings_num = self._extract_innings_num(q)
+        if innings_num is not None and not player and re.search(
+            r"\b(?:score|scoreboard|total)\b|how many runs|runs scored|runs were scored",
+            q,
+        ):
+            return {"intent": "INNINGS_SCORE", "innings": innings_num}
         if re.search(
             r"current score|what(?:'s| is) the score|score now|team score|how many runs (?:has|have) (?:the )?(?:team|india|australia)",
             q,
@@ -927,7 +934,13 @@ class AIService:
             return self._answer_most_wickets(
                 facts, current_innings_only=self._is_current_innings_question(normalized_q)
             )
+        if intent == "INNINGS_SCORE":
+            innings = classified.get("innings") or self._extract_innings_num(normalized_q)
+            return self._answer_innings_score(facts, innings)
         if intent == "CURRENT_SCORE":
+            innings = self._extract_innings_num(normalized_q)
+            if innings is not None:
+                return self._answer_innings_score(facts, innings)
             return self._answer_current_score(facts)
         if intent == "RUN_RATE":
             return self._answer_run_rate(facts)
@@ -1020,6 +1033,44 @@ class AIService:
         return (
             f"{board['batting_team']} are {board['runs']}/{board['wickets']} "
             f"after {board['overs']} overs in innings {innings}."
+        )
+
+    def _extract_innings_num(self, normalized_q: str) -> int | None:
+        if re.search(
+            r"\b(?:first|1st)\s+innings\b|\binnings\s*(?:1|one)\b",
+            normalized_q,
+        ):
+            return 1
+        if re.search(
+            r"\b(?:second|2nd)\s+innings\b|\binnings\s*(?:2|two)\b",
+            normalized_q,
+        ):
+            return 2
+        return None
+
+    def _answer_innings_score(self, facts: dict[str, Any], innings: int | None) -> str:
+        if innings not in (1, 2):
+            return UNSUPPORTED_ANSWER
+        current = int(facts.get("current_innings") or 1)
+        boards = facts.get("scoreboards") or {}
+        board = boards.get(str(innings)) if isinstance(boards, dict) else None
+        if not isinstance(board, dict) or (
+            innings > current
+            and int(board.get("legal_balls") or 0) == 0
+            and int(board.get("runs") or 0) == 0
+        ):
+            return f"Innings {innings} has not started yet."
+        batting = board.get("batting_team") or "The batting side"
+        runs = int(board.get("runs") or 0)
+        wickets = int(board.get("wickets") or 0)
+        overs = board.get("overs") or "0.0"
+        if innings < current:
+            return (
+                f"{batting} finished innings {innings} at {runs}/{wickets} "
+                f"after {overs} overs."
+            )
+        return (
+            f"{batting} are {runs}/{wickets} after {overs} overs in innings {innings}."
         )
 
     def _answer_run_rate(self, facts: dict[str, Any]) -> str:
