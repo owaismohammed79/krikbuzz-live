@@ -693,6 +693,40 @@ async def test_ask_best_batter_after_innings_two_starts(
     assert "0 runs" not in answer
 
 
+async def test_ask_first_innings_score_after_innings_two_starts(
+    async_client: AsyncClient, admin_token: str
+) -> None:
+    await _simulate(async_client, admin_token, runs_off_bat=6, striker="Rohit Sharma")
+    await _simulate(async_client, admin_token, runs_off_bat=4, striker="Rohit Sharma")
+    for _ in range(28):
+        await _simulate(async_client, admin_token, runs_off_bat=0)
+
+    snapshot = (await async_client.get("/api/matches")).json()["matches"][0]
+    assert snapshot["scoreboard"]["innings"] == 2
+
+    first = await _simulate(async_client, admin_token, runs_off_bat=1)
+    assert first["innings"] == 2
+
+    score = await async_client.post(
+        "/api/matches/demo/ask", json={"question": "what was the first innings score?"}
+    )
+    total = await async_client.post(
+        "/api/matches/demo/ask", json={"question": "what was the first innings total?"}
+    )
+    current = await async_client.post(
+        "/api/matches/demo/ask", json={"question": "what is the score?"}
+    )
+
+    assert score.status_code == 200
+    assert total.status_code == 200
+    assert current.status_code == 200
+    assert "10/0" in score.json()["answer"]
+    assert "innings 1" in score.json()["answer"]
+    assert "10/0" in total.json()["answer"]
+    assert "Australia are 1/0" in current.json()["answer"]
+    assert "innings 2" in current.json()["answer"]
+
+
 async def test_ask_unsupported_question_is_refused(
     async_client: AsyncClient, admin_token: str
 ) -> None:

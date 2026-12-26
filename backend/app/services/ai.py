@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from typing import Any
 
@@ -28,9 +29,13 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-helium")
 GROQ_MODELS = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b")
 GROQ_ASK_MODELS = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b")
+# Live OpenRouter :free slugs rotate and 404 when a partner delists them.
+# `openrouter/free` is the catalog router; Gemma 4 IDs were listed on 2026-12-26.
+# Override with OPENROUTER_MODELS=id1,id2 when the catalog moves again.
 OPENROUTER_MODELS = (
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "google/gemma-3-27b-it:free",
+    "openrouter/free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
 )
 
 # Default rotation: Gemini AI Studio Free -> Groq Free -> OpenRouter ":free".
@@ -128,6 +133,7 @@ UNSUPPORTED_PATTERNS = (
     r"man\s+of\s+the\s+(match|series|tournament)",
     r"icc\s+(points|standings)",
     r"how\s+many\s+(tests?|odis?|t20is?)\s+has",
+    r"\btoss\b",
 )
 
 # Obvious abuse only. Normal cricket banter such as "Come on India!", "What a six!",
@@ -199,6 +205,36 @@ _ABUSE_PHRASES = (
     "teri maa ki",
 )
 
+# Directed threats, stalking/doxxing, and violence/self-harm incitement.
+# These MUST be caught locally: LLM moderation fails open when providers are
+# down or rate-limited, and the slur list alone does not cover this class.
+# Cricket banter such as "India will destroy Australia", "killer yorker",
+# "kill that chase", "brutal six", and "beat them by 50 runs" must not match.
+_THREAT_PATTERNS = (
+    # First-person / directed violence
+    r"\bi(?:['’]?ll| will| am going to|['’]?m going to| am gonna|['’]?m gonna| gonna)\s+"
+    r"(?:find|hurt|kill|murder|stab|shoot|attack|beat(?:\s+up)?)\s+you\b",
+    r"\b(?:hurt|kill|murder|stab|shoot|attack)\s+you\b",
+    r"\bbeat\s+you\s+up\b",
+    r"\b(?:gonna|going to)\s+(?:hurt|kill|murder|stab|shoot|attack)\s+you\b",
+    r"\bfind you after (?:the )?(?:match|game)\b",
+    r"\bi(?:['’]?ll| will)\s+find you\b",
+    # Doxxing / stalking
+    r"\bi know where you (?:live|stay|work|are)\b",
+    r"\bi know (?:your|ur) (?:home |house )?address\b",
+    r"\bi(?:['’]?ll| will| am going to|['’]?m going to)\s+come to your (?:house|home|place)\b",
+    r"\bcoming to your (?:house|home|place)\b",
+    r"\bknow where you live\b",
+    # Self-harm / violence incitement
+    r"\b(?:go\s+)?kill yourself\b",
+    r"\byou should (?:kill yourself|die|go die)\b",
+    r"\bhope you (?:die|get hurt|get killed)\b",
+    r"\bi hope you (?:die|get hurt|get killed)\b",
+    r"\b(?:go|gonna|going to)\s+(?:kill|hurt|stab|shoot)\s+(?:him|her|them)\b",
+    r"\bcommit suicide\b",
+    r"\bend your life\b",
+)
+
 
 def _collapse_repeats(value: str) -> str:
     """Collapse runs of a repeated character: ``fuuuck`` -> ``fuck``."""
@@ -236,10 +272,28 @@ def _abuse_tokens(text: str) -> list[str]:
     return [_collapse_repeats(token) for token in spaced.split() if token]
 
 
-def local_abuse_prefilter(text: str) -> bool:
-    """Return True when the message is obvious abuse and should be blocked."""
+def _normalize_threat_text(text: str) -> str:
+    lowered = text.lower().replace("’", "'").replace("`", "'")
+    spaced = re.sub(r"[^a-z0-9'\s]", " ", lowered)
+    return re.sub(r"\s+", " ", spaced).strip()
+
+
+def local_threat_prefilter(text: str) -> bool:
+    """Return True when the message is a violent, stalking, or doxxing threat."""
     if not isinstance(text, str) or not text.strip():
         return False
+    normalized = _normalize_threat_text(text)
+    if not normalized:
+        return False
+    return any(re.search(pattern, normalized) for pattern in _THREAT_PATTERNS)
+
+
+def local_abuse_prefilter(text: str) -> bool:
+    """Return True when the message is obvious abuse or a directed threat."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if local_threat_prefilter(text):
+        return True
     tokens = _abuse_tokens(text)
     if not tokens:
         return False
@@ -255,26 +309,159 @@ def local_abuse_prefilter(text: str) -> bool:
     return False
 
 
+def _models_from_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    parsed = tuple(part.strip() for part in raw.split(",") if part.strip())
+    return parsed or default
+
+
+def _commentary_pick(ball_data: dict[str, Any], options: tuple[str, ...]) -> str:
+    key = "|".join(
+        str(ball_data.get(field) or "")
+        for field in (
+            "seq",
+            "over_num",
+            "ball_in_over",
+            "striker",
+            "bowler",
+            "runs_off_bat",
+            "extras",
+            "extra_type",
+            "is_wicket",
+            "wicket_type",
+        )
+    )
+    return options[sum(ord(ch) for ch in key) % len(options)]
+
+
 def factual_commentary_fallback(ball_data: dict[str, Any]) -> str:
+    """Natural one-line commentary grounded only in this delivery's fields."""
+    striker = ball_data.get("striker") or "The batter"
+    bowler = ball_data.get("bowler") or "the bowler"
     runs = int(ball_data.get("runs_off_bat") or 0)
     extras = int(ball_data.get("extras") or 0)
-    kind = ball_data.get("extra_type")
-    parts = []
-    if kind in ("wide", "noball"):
-        label = "Wide" if kind == "wide" else "No-ball"
-        parts.append(f"{label} for {extras} extra{'s' if extras != 1 else ''}.")
-    elif kind in ("bye", "legbye"):
-        label = "bye" if kind == "bye" else "leg bye"
-        parts.append(f"{extras} {label}{'s' if extras != 1 else ''}.")
-    if runs:
-        parts.append(f"{runs} run{'s' if runs != 1 else ''} off the bat.")
-    if ball_data.get("is_wicket"):
-        who = ball_data.get("dismissed_batter") or ball_data.get("striker") or "The batter"
-        how = (ball_data.get("wicket_type") or "").replace("_", " ")
-        parts.append(f"{who} is out ({how})." if how else f"{who} is out.")
-    if not parts:
-        return "No run."
-    return " ".join(parts)
+    extra_type = (ball_data.get("extra_type") or "none").lower()
+    is_wicket = bool(ball_data.get("is_wicket"))
+    wicket_type = (ball_data.get("wicket_type") or "").replace("_", " ").strip()
+    dismissed = ball_data.get("dismissed_batter") or striker
+
+    extra_bit = ""
+    if extra_type == "wide":
+        extra_label = "wide" if extras == 1 else f"{extras} wides"
+        extra_bit = _commentary_pick(
+            ball_data,
+            (
+                f"Wide from {bowler} to {striker}",
+                f"{bowler} sends down a {extra_label} to {striker}",
+                f"{extra_label.capitalize()} called against {bowler}",
+            ),
+        )
+    elif extra_type == "noball":
+        extra_bit = _commentary_pick(
+            ball_data,
+            (
+                f"No-ball from {bowler} to {striker}",
+                f"{bowler} oversteps for a no-ball against {striker}",
+                f"No-ball called on {bowler}",
+            ),
+        )
+    elif extra_type == "bye":
+        noun = "bye" if extras == 1 else "byes"
+        extra_bit = _commentary_pick(
+            ball_data,
+            (
+                f"{extras} {noun} as {striker} faces {bowler}",
+                f"{bowler} to {striker}, {extras} {noun}",
+            ),
+        )
+    elif extra_type == "legbye":
+        noun = "leg-bye" if extras == 1 else "leg-byes"
+        extra_bit = _commentary_pick(
+            ball_data,
+            (
+                f"{extras} {noun} as {striker} faces {bowler}",
+                f"{bowler} to {striker}, {extras} {noun}",
+            ),
+        )
+
+    if runs == 0:
+        run_bit = _commentary_pick(
+            ball_data,
+            (
+                f"{bowler} to {striker}, no run",
+                f"{striker} faces {bowler} and takes no run",
+                f"No run as {striker} meets {bowler}",
+            ),
+        )
+    elif runs == 1:
+        run_bit = _commentary_pick(
+            ball_data,
+            (
+                f"{striker} takes a single off {bowler}",
+                f"{bowler} to {striker}, 1 run",
+                f"One run for {striker} off {bowler}",
+            ),
+        )
+    elif runs == 4:
+        run_bit = _commentary_pick(
+            ball_data,
+            (
+                f"{striker} hits a four off {bowler}",
+                f"Four for {striker} off {bowler}",
+                f"{bowler} to {striker}, four runs",
+            ),
+        )
+    elif runs == 6:
+        run_bit = _commentary_pick(
+            ball_data,
+            (
+                f"{striker} hits a six off {bowler}",
+                f"Six for {striker} off {bowler}",
+                f"{bowler} to {striker}, six runs",
+            ),
+        )
+    else:
+        run_bit = _commentary_pick(
+            ball_data,
+            (
+                f"{striker} takes {runs} runs off {bowler}",
+                f"{bowler} to {striker}, {runs} runs",
+                f"{runs} runs for {striker} off {bowler}",
+            ),
+        )
+
+    if extra_type in ("bye", "legbye"):
+        body = extra_bit
+    elif extra_type in ("wide", "noball"):
+        body = extra_bit if runs == 0 else f"{extra_bit}; {run_bit}"
+    else:
+        body = run_bit
+
+    if is_wicket:
+        how = f" ({wicket_type})" if wicket_type else ""
+        wicket_bit = _commentary_pick(
+            ball_data,
+            (
+                f"{dismissed} is out{how}, bowled by {bowler}"
+                if wicket_type == "bowled"
+                else f"{dismissed} is out{how}",
+                f"Wicket: {dismissed} is dismissed{how}",
+                f"{bowler} strikes, and {dismissed} is out{how}",
+            ),
+        )
+        if extra_type in ("wide", "noball", "bye", "legbye") or runs:
+            body = f"{body}. {wicket_bit}"
+        else:
+            body = wicket_bit
+
+    line = re.sub(r"\s+", " ", body).strip()
+    if not line.endswith("."):
+        line += "."
+    if len(line) > MAX_COMMENTARY_CHARS:
+        line = line[: MAX_COMMENTARY_CHARS - 3].rstrip() + "..."
+    return line
 
 
 def _clean_model_text(text: str | None) -> str:
@@ -290,6 +477,7 @@ class AIService:
         self._commentary_sem = asyncio.Semaphore(COMMENTARY_CONCURRENCY)
         self._commentary_tasks: set[asyncio.Task[Any]] = set()
         self._commentary_inflight: set[tuple[str, int]] = set()
+        self._dead_models: set[tuple[str, str]] = set()
 
     def _gemini_key(self) -> str:
         return (getattr(settings, "GEMINI_API_KEY", None) or "").strip()
@@ -445,15 +633,24 @@ class AIService:
         caller moves to the next provider without wasting latency.
         """
         if name == "gemini":
-            models: tuple[str, ...] = TASK_MODEL_OVERRIDES.get((purpose, "gemini"), GEMINI_MODELS)
+            models: tuple[str, ...] = TASK_MODEL_OVERRIDES.get(
+                (purpose, "gemini"), _models_from_env("GEMINI_MODELS", GEMINI_MODELS)
+            )
         elif name == "groq":
-            models = TASK_MODEL_OVERRIDES.get((purpose, "groq"), GROQ_MODELS)
+            models = TASK_MODEL_OVERRIDES.get(
+                (purpose, "groq"), _models_from_env("GROQ_MODELS", GROQ_MODELS)
+            )
         elif name == "openrouter":
-            models = TASK_MODEL_OVERRIDES.get((purpose, "openrouter"), OPENROUTER_MODELS)
+            models = TASK_MODEL_OVERRIDES.get(
+                (purpose, "openrouter"),
+                _models_from_env("OPENROUTER_MODELS", OPENROUTER_MODELS),
+            )
         else:
             return None
 
         for model in models:
+            if (name, model) in self._dead_models:
+                continue
             try:
                 if name == "gemini":
                     text = await self._call_gemini_model(
@@ -487,6 +684,8 @@ class AIService:
                 raise
             except ProviderUnavailable as exc:
                 logger.info("AI provider %s/%s unavailable: %s", name, model, exc)
+                if "http 404" in str(exc):
+                    self._dead_models.add((name, model))
                 continue
             except Exception as exc:  # noqa: BLE001 — provider isolation
                 logger.info("AI provider %s/%s error: %s", name, model, exc)
@@ -820,6 +1019,12 @@ class AIService:
             return {"intent": "MOST_WICKETS"}
         if re.search(r"run[\s-]?rate|\brrr\b|required rate", q):
             return {"intent": "RUN_RATE"}
+        innings_num = self._extract_innings_num(q)
+        if innings_num is not None and not player and re.search(
+            r"\b(?:score|scoreboard|total)\b|how many runs|runs scored|runs were scored",
+            q,
+        ):
+            return {"intent": "INNINGS_SCORE", "innings": innings_num}
         if re.search(
             r"current score|what(?:'s| is) the score|score now|team score|how many runs (?:has|have) (?:the )?(?:team|india|australia)",
             q,
@@ -879,7 +1084,13 @@ class AIService:
             return self._answer_most_wickets(
                 facts, current_innings_only=self._is_current_innings_question(normalized_q)
             )
+        if intent == "INNINGS_SCORE":
+            innings = classified.get("innings") or self._extract_innings_num(normalized_q)
+            return self._answer_innings_score(facts, innings)
         if intent == "CURRENT_SCORE":
+            innings = self._extract_innings_num(normalized_q)
+            if innings is not None:
+                return self._answer_innings_score(facts, innings)
             return self._answer_current_score(facts)
         if intent == "RUN_RATE":
             return self._answer_run_rate(facts)
@@ -972,6 +1183,44 @@ class AIService:
         return (
             f"{board['batting_team']} are {board['runs']}/{board['wickets']} "
             f"after {board['overs']} overs in innings {innings}."
+        )
+
+    def _extract_innings_num(self, normalized_q: str) -> int | None:
+        if re.search(
+            r"\b(?:first|1st)\s+innings\b|\binnings\s*(?:1|one)\b",
+            normalized_q,
+        ):
+            return 1
+        if re.search(
+            r"\b(?:second|2nd)\s+innings\b|\binnings\s*(?:2|two)\b",
+            normalized_q,
+        ):
+            return 2
+        return None
+
+    def _answer_innings_score(self, facts: dict[str, Any], innings: int | None) -> str:
+        if innings not in (1, 2):
+            return UNSUPPORTED_ANSWER
+        current = int(facts.get("current_innings") or 1)
+        boards = facts.get("scoreboards") or {}
+        board = boards.get(str(innings)) if isinstance(boards, dict) else None
+        if not isinstance(board, dict) or (
+            innings > current
+            and int(board.get("legal_balls") or 0) == 0
+            and int(board.get("runs") or 0) == 0
+        ):
+            return f"Innings {innings} has not started yet."
+        batting = board.get("batting_team") or "The batting side"
+        runs = int(board.get("runs") or 0)
+        wickets = int(board.get("wickets") or 0)
+        overs = board.get("overs") or "0.0"
+        if innings < current:
+            return (
+                f"{batting} finished innings {innings} at {runs}/{wickets} "
+                f"after {overs} overs."
+            )
+        return (
+            f"{batting} are {runs}/{wickets} after {overs} overs in innings {innings}."
         )
 
     def _answer_run_rate(self, facts: dict[str, Any]) -> str:
