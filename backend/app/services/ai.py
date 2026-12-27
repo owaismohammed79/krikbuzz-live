@@ -17,6 +17,7 @@ from app.config import settings
 from app.db import AsyncSessionLocal
 from app.models import Ball, Game, Match
 from app.services.cricket_engine import compute_verified_match_facts
+from app.services.log_redact import redact_text
 from app.services.pubsub import pubsub_manager
 
 logger = logging.getLogger(__name__)
@@ -562,10 +563,12 @@ class AIService:
         }
         data = await self._post_json(
             GEMINI_URL_TEMPLATE.format(model=model),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": key,
+            },
             payload=payload,
             timeout=timeout,
-            params={"key": key},
         )
         candidates = data.get("candidates") or []
         if not candidates:
@@ -683,12 +686,12 @@ class AIService:
             except ProviderRateLimited:
                 raise
             except ProviderUnavailable as exc:
-                logger.info("AI provider %s/%s unavailable: %s", name, model, exc)
+                logger.info("AI provider %s/%s unavailable: %s", name, model, redact_text(str(exc)))
                 if "http 404" in str(exc):
                     self._dead_models.add((name, model))
                 continue
             except Exception as exc:  # noqa: BLE001 — provider isolation
-                logger.info("AI provider %s/%s error: %s", name, model, exc)
+                logger.info("AI provider %s/%s error: %s", name, model, redact_text(str(exc)))
                 continue
             if text:
                 return text
@@ -740,7 +743,7 @@ class AIService:
                     logger.info("AI provider %s quota exhausted; rotating", name)
                     break
                 except Exception as exc:  # noqa: BLE001 — provider isolation
-                    logger.info("AI provider %s failed: %s", name, exc)
+                    logger.info("AI provider %s failed: %s", name, redact_text(str(exc)))
                     text = None
                 if text:
                     return text
