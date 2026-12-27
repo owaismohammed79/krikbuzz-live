@@ -1,10 +1,10 @@
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Ball, Game, Match
+from app.models import Ball, ChatMessage, Game, Match
 from app.services.cricket_engine import (
     compute_prediction_window,
     compute_scoreboard,
@@ -55,6 +55,11 @@ async def _ensure_live_game(db: AsyncSession, match: Match) -> Game:
 async def load_game_balls(db: AsyncSession, game_id: int) -> list[Ball]:
     result = await db.execute(select(Ball).where(Ball.game_id == game_id).order_by(Ball.seq.asc()))
     return list(result.scalars().all())
+
+
+async def clear_match_chat(db: AsyncSession, match_id: str) -> None:
+    """Drop every fan-chat row for ``match_id``. Caller commits."""
+    await db.execute(delete(ChatMessage).where(ChatMessage.match_id == match_id))
 
 
 def _merge_delivery(generated: dict[str, Any], override: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -179,7 +184,13 @@ async def record_delivery(
     if match is None:
         raise LookupError(f"Match '{match_id}' not found")
 
+    previous_game_id = match.current_game_id
     game = await _ensure_live_game(db, match)
+    opened_new_game = previous_game_id is not None and game.id != previous_game_id
+    chat_cleared = False
+    if opened_new_game:
+        await clear_match_chat(db, match.id)
+        chat_cleared = True
     balls = await load_game_balls(db, game.id)
     innings = int(game.current_innings or 1)
 
@@ -254,6 +265,8 @@ async def record_delivery(
         innings2_wickets = sum(1 for b in balls if b.innings == 2 and b.is_wicket)
         game.status = "completed"
         game.result_text = _result_text(match, innings1_total, innings2_runs, innings2_wickets)
+        await clear_match_chat(db, match.id)
+        chat_cleared = True
 
     ball_dict = serialize_ball(ball)
     payload = {
@@ -270,5 +283,7 @@ async def record_delivery(
     await _publish(match.id, payload)
     if leaderboard_payload is not None:
         await _publish(match.id, leaderboard_payload)
+    if chat_cleared:
+        await _publish(match.id, {"type": "chat_clear", "matchId": match.id})
     _schedule_commentary(ball_dict)
     return payload

@@ -65,6 +65,7 @@ export interface MatchState {
   applyCommentary: (seq: number, commentary: string) => void;
   addChatMessage: (message: ChatMessage) => void;
   setChatMessages: (messages: ChatMessage[]) => void;
+  clearChatMessages: () => void;
   setLeaderboard: (entries: LeaderboardEntry[]) => void;
 }
 
@@ -139,6 +140,8 @@ export const useMatchStore = create<MatchState>((set, get) => ({
     const merged = new Map([...get().chatMessages, ...messages].map(m => [m.id, m]));
     set({ chatMessages: [...merged.values()].sort((a, b) => a.id - b.id).slice(-50) });
   },
+
+  clearChatMessages: () => set({ chatMessages: [] }),
 
   setLeaderboard: (leaderboard) => set({ leaderboard }),
 }));

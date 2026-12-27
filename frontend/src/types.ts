@@ -119,6 +119,11 @@ export interface ChatEvent extends ChatMessage {
   type: "chat";
 }
 
+export interface ChatClearEvent {
+  type: "chat_clear";
+  matchId: string;
+}
+
 export interface LeaderboardEvent {
   type: "leaderboard";
   leaderboard: LeaderboardEntry[];
@@ -128,4 +133,5 @@ export type WsMessage =
   | LiveBall
   | CommentaryEvent
   | ChatEvent
+  | ChatClearEvent
   | LeaderboardEvent;

@@ -38,3 +38,11 @@ test("late history cannot discard a live message or duplicate a sent one", () =>
   store().addChatMessage({ id: 52 });
   assert.deepEqual(store().chatMessages.map(m => m.id), Array.from({ length: 50 }, (_, i) => i + 3));
 });
+
+test("clearing chat drops every stored message", () => {
+  store().addChatMessage({ id: 1, text: "Come on India!" });
+  store().clearChatMessages();
+  assert.deepEqual(store().chatMessages, []);
+  store().setChatMessages([{ id: 2, text: "New game" }]);
+  assert.deepEqual(store().chatMessages.map(m => m.id), [2]);
+});

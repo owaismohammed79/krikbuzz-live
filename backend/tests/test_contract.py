@@ -606,6 +606,46 @@ async def test_chat_unknown_match_returns_404(
     assert response.status_code == 404
 
 
+async def test_chat_clears_when_the_match_ends(
+    async_client: AsyncClient, fan_token: str, admin_token: str
+) -> None:
+    posted = await async_client.post(
+        "/api/matches/demo/chat",
+        headers=_auth(fan_token),
+        json={"text": "Come on India!"},
+    )
+    assert posted.status_code == 200
+    history = await async_client.get("/api/matches/demo/chat")
+    assert [row["text"] for row in history.json()["messages"]] == ["Come on India!"]
+
+    from app.db import AsyncSessionLocal
+    from app.models import Match
+
+    async with AsyncSessionLocal() as session:
+        match = await session.get(Match, "demo")
+        assert match is not None
+        match.overs_limit = 1
+        await session.commit()
+
+    for _ in range(6):
+        await _simulate(async_client, admin_token, runs_off_bat=0)
+    final = await _simulate(async_client, admin_token, runs_off_bat=1)
+    assert final["result_text"]
+
+    cleared = await async_client.get("/api/matches/demo/chat")
+    assert cleared.status_code == 200
+    assert cleared.json()["messages"] == []
+
+    again = await async_client.post(
+        "/api/matches/demo/chat",
+        headers=_auth(fan_token),
+        json={"text": "What a finish!"},
+    )
+    assert again.status_code == 200
+    after = await async_client.get("/api/matches/demo/chat")
+    assert [row["text"] for row in after.json()["messages"]] == ["What a finish!"]
+
+
 # ---------------------------------------------------------------------------
 # Ask the Match
 # ---------------------------------------------------------------------------

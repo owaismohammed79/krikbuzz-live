@@ -12,7 +12,7 @@ This repository is an India AI Open Round 2 submission. The design notes live in
 | **M2 Live feed** | `GET /api/matches`, sequenced ball history, and an admin-only simulate endpoint. The simulator writes a delivery about every 2 seconds and starts the next game as soon as one finishes. |
 | **M3 Realtime** | WebSocket fan-out of balls, commentary, chat, and leaderboard updates. Reconnect with `?since=<seq>` replays missed balls from Postgres. |
 | **M4 Predictions** | Authenticated fans pick `0-5`, `6-10`, or `11+` for the next over. The first delivery of that over locks the pick. Scoring is 10 / 3 / 0. |
-| **M5 Chat** | Authenticated chat, last 50 messages, 5 messages per 10 seconds per user, local abuse filter, optional LLM moderation. |
+| **M5 Chat** | Authenticated chat, last 50 messages, 5 messages per 10 seconds per user, local abuse filter, optional LLM moderation. Chat is cleared when a game ends. |
 | **M6 AI** | Non-blocking ball commentary and grounded **Ask the Match**. Answers are computed from recorded match facts. |
 | **M7 UI** | React match centre with live scoreboard, ball feed, predictions, leaderboard, chat, and Ask. |
 | **G1 Redis pub/sub** | Match events publish on Redis channel `match:{matchId}` so more than one API process can fan out the same feed. If Redis is unreachable, a single process falls back to in-memory fan-out. |
@@ -92,7 +92,7 @@ Five Compose services run together: Postgres, Redis, the FastAPI API, the simula
 
 On startup the API (and the simulator) create tables, seed the admin user, and ensure match `demo` exists. `python -m app.simulator` then records one delivery at a time on a monotonic clock (`SIMULATOR_INTERVAL_SEC`, default 2 seconds). Each ball is committed under a match-row lock, assigned the next `seq`, published to Redis, and only then handed to commentary generation.
 
-A finished game (chase completed, overs exhausted, or all out) is marked completed. The next delivery opens a new `games` row on the same `demo` channel. `seq` keeps increasing across games so reconnect replay stays monotonic. Scorecards and predictions belong to the current game.
+A finished game (chase completed, overs exhausted, or all out) is marked completed. Fan chat for that match is deleted and a `chat_clear` frame is published so connected clients drop the old messages. The next delivery opens a new `games` row on the same `demo` channel. `seq` keeps increasing across games so reconnect replay stays monotonic. Scorecards and predictions belong to the current game.
 
 ### Realtime fan-out, Redis, and reconnect replay
 
@@ -131,10 +131,10 @@ Protected routes expect `Authorization: Bearer <jwt>`. Missing or invalid tokens
 | `POST` | `/api/matches/:id/simulate` | Admin | Optional delivery body. Fan `403`, anonymous `401`. |
 | `POST` | `/api/matches/:id/predictions` | Fan/admin | Body `{innings, over, bucket}` with bucket `0-5`, `6-10`, or `11+`. Locked or duplicate over `409`. |
 | `GET` | `/api/matches/:id/leaderboard` | No | `{leaderboard:[{user_id, name, points, predictions_count, exact_hits}]}`. |
-| `GET` | `/api/matches/:id/chat` | No | Last 50 messages, oldest first. |
+| `GET` | `/api/matches/:id/chat` | No | Last 50 messages, oldest first. Empty after a game ends. |
 | `POST` | `/api/matches/:id/chat` | Fan/admin | Body `{text}` (1–500 chars). Rate limit `429` with `Retry-After`. Moderation block `422`. |
 | `POST` | `/api/matches/:id/ask` | No | Body `{question}` (1–500 chars). `200 {"answer":"..."}`. |
-| `WS` | `/ws?matchId=<id>&since=<seq>` | No | Frames: `ball`, `commentary`, `chat`, `leaderboard`. Default `matchId=demo`, `since=0`. |
+| `WS` | `/ws?matchId=<id>&since=<seq>` | No | Frames: `ball`, `commentary`, `chat`, `chat_clear`, `leaderboard`. Default `matchId=demo`, `since=0`. |
 
 ## Tests
 

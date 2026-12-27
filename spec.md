@@ -191,7 +191,7 @@ Protected endpoints require `Authorization: Bearer <jwt>`. Missing or invalid to
 ### WebSocket Realtime Hub (M3)
 - **`WS /ws?matchId=<id>&since=<seq>`**
   - Every ball message has `"type": "ball"` and strictly increasing integer `"seq"`, plus `game_id`, delivery fields, and updated `scoreboard` & `prediction_window`.
-  - Follow-up events on the same socket: `type: "commentary"` (updates ball `seq` in place without moving `lastSeq`), `type: "chat"`, `type: "leaderboard"`.
+  - Follow-up events on the same socket: `type: "commentary"` (updates ball `seq` in place without moving `lastSeq`), `type: "chat"`, `type: "chat_clear"`, `type: "leaderboard"`.
 
 ### Predictions & Leaderboard (M4)
 - **`POST /api/matches/:id/predictions`** `{innings, over, bucket}` (Bearer auth)
@@ -210,6 +210,7 @@ Protected endpoints require `Authorization: Bearer <jwt>`. Missing or invalid to
   - Synchronous async-I/O AI moderation -> `422 Unprocessable Entity` on abuse.
   - Persists to `chat_messages` and publishes `type: "chat"` over Redis Pub/Sub.
 - **`GET /api/matches/:id/chat`** -> last 50 messages chronologically.
+- When a game ends, delete that match's `chat_messages` and publish `type: "chat_clear"`.
 
 ### Ask the Match (M6b)
 - **`POST /api/matches/:id/ask`** `{question}` -> `200 {"answer": "..."}`.

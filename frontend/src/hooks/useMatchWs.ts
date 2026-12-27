@@ -1,12 +1,19 @@
 import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { getCurrentGame } from "../api/client";
 import { loadSnapshot } from "../offline/storage";
 import { useMatchStore } from "../stores/matchStore";
 import type { WsMessage } from "../types";
 
 export function useMatchWs(matchId: string): void {
+  const queryClient = useQueryClient();
+
   useEffect(() => {
     const store = useMatchStore.getState;
+    const clearChat = () => {
+      store().clearChatMessages();
+      queryClient.setQueryData(["chat", matchId], []);
+    };
     const controller = new AbortController();
     let socket: WebSocket | undefined;
     let timer: number | undefined;
@@ -80,6 +87,8 @@ export function useMatchWs(matchId: string): void {
             return store().applyCommentary(message.seq, message.commentary);
           case "chat":
             return store().addChatMessage(message);
+          case "chat_clear":
+            return clearChat();
           case "leaderboard":
             return store().setLeaderboard(message.leaderboard);
           default:
@@ -112,5 +121,5 @@ export function useMatchWs(matchId: string): void {
       socket?.close();
       socket = undefined;
     };
-  }, [matchId]);
+  }, [matchId, queryClient]);
 }
