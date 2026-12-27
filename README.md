@@ -6,23 +6,28 @@ Krikbuzz Live is a mobile-first, real-time cricket match centre. A simulator kee
 
 This repository is an India AI Open Round 2 submission. The design notes live in [`spec.md`](spec.md). The implemented system is described in [`ARCHITECTURE.md`](ARCHITECTURE.md). This README describes what the code actually implements.
 
-## Implemented features
+## Feature status
 
-| Area | What is implemented |
-| --- | --- |
-| **M1 Auth** | Signup and login with Argon2id password hashes and JWTs. Signup always creates a `fan`. An admin user is seeded from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. |
-| **M2 Live feed** | `GET /api/matches`, sequenced ball history, and an admin-only simulate endpoint. The simulator writes a delivery about every 2 seconds and starts the next game as soon as one finishes. |
-| **M3 Realtime** | WebSocket fan-out of balls, commentary, chat, `chat_clear`, and leaderboard updates. Reconnect with `?since=<seq>` replays missed balls from Postgres. |
-| **M4 Predictions** | Authenticated fans pick `0-5`, `6-10`, or `11+` for the next over. The first delivery of that over locks the pick. Scoring is 10 / 3 / 0. |
-| **M5 Chat** | Authenticated chat, last 50 messages, 5 messages per 10 seconds per user, local abuse filter, optional LLM moderation. Chat is cleared when a game ends. |
-| **M6 AI** | Non-blocking ball commentary and grounded **Ask the Match**. Answers are computed from recorded match facts. |
-| **M7 UI** | React match centre with live scoreboard, ball feed, predictions, leaderboard, chat, and Ask. |
-| **G1 Redis pub/sub** | Match events publish on Redis channel `match:{matchId}` so more than one API process can fan out the same feed. If Redis is unreachable, a single process falls back to in-memory fan-out. |
-| **Offline PWA bonus** | Installable PWA (`vite-plugin-pwa`) plus an IndexedDB snapshot of the latest scorecard. Offline, the UI shows the cached score and a last-updated time, then reconnects and catches up. |
+| Item | Status | What the code does |
+| --- | --- | --- |
+| **M1 Auth** | Implemented | Signup and login with Argon2id password hashes and JWTs. Signup always creates a `fan`. An admin user is seeded from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. |
+| **M2 Live feed** | Implemented | `GET /api/matches`, sequenced ball history, and an admin-only simulate endpoint. The simulator writes a delivery about every 2 seconds and starts the next game as soon as one finishes. |
+| **M3 Realtime** | Implemented | WebSocket fan-out of balls, commentary, chat, `chat_clear`, and leaderboard updates. Reconnect with `?since=<seq>` replays missed balls from Postgres. |
+| **M4 Predictions** | Implemented | Authenticated fans pick `0-5`, `6-10`, or `11+` for the next over. The first delivery of that over locks the pick. Scoring is 10 / 3 / 0. |
+| **M5 Chat** | Implemented | Authenticated chat, last 50 messages, 5 messages per 10 seconds per user, local abuse filter, optional LLM moderation. Chat is cleared when a game ends. |
+| **M6 AI** | Implemented | Non-blocking ball commentary and grounded text **Ask the Match**. Answers are computed from recorded match facts. |
+| **M7 UI** | Implemented | React match centre with live scoreboard, ball feed, predictions, leaderboard, chat, and Ask. |
+| **G1 Redis Pub/Sub** | Implemented | Match events publish on Redis channel `match:{matchId}` so more than one API process can fan out the same feed. If Redis is unreachable, a single process falls back to in-memory fan-out. |
+| **Offline PWA bonus** | Implemented | Installable PWA (`vite-plugin-pwa`) plus an IndexedDB snapshot of the latest scorecard. Offline, the UI shows the cached score and a last-updated time, then reconnects and catches up. |
+| **G2 AI innings summary** | Not implemented | There is no innings-summary generator or endpoint. |
+| **Wicket push notifications** | Not implemented | Wickets appear on the live feed and scoreboard only. The app does not send browser or mobile push notifications. |
+| **Voice "Ask the match"** | Not implemented | Ask the Match is a typed text question. There is no speech input or spoken answer. |
 
-Not implemented: innings-summary generation (G2), wicket push notifications, and voice Ask.
+## Setup
 
-## Quickstart
+Two supported ways to run the app: local Docker Compose, and a single-container Railway deploy. Environment variable names and local defaults are listed in [`.env.example`](.env.example).
+
+### Local: `docker compose up`
 
 Requirements: Docker Engine and Docker Compose v2.24 or newer (`env_file.required` is used so a missing `.env` does not block startup).
 
@@ -55,7 +60,7 @@ Vite's local dev server, when run outside Compose, listens on `5173` and proxies
 
 ### Credentials and environment
 
-Copying `.env.example` to `.env` is optional for a first boot. Compose supplies the same defaults when `.env` is missing, and values in `.env` override those defaults.
+Copy [`.env.example`](.env.example) to `.env` to override defaults. Copying is optional for a first boot. Compose supplies the same defaults when `.env` is missing, and values in `.env` override those defaults. Do not commit `.env`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -66,11 +71,18 @@ Copying `.env.example` to `.env` is optional for a first boot. Compose supplies 
 | `SIMULATOR_INTERVAL_SEC` | `2.0` | Seconds between simulated deliveries |
 | `RUN_EMBEDDED_SIMULATOR` | `false` | When `true`, the API process runs the simulator in-process. Leave this off for Compose and pytest. |
 
-Sign in as the seeded admin with `admin@krikbuzz.live` / `admin123456`, or create a fan account from the UI. There is no pre-seeded fan user. Fans can watch without signing in; predictions and chat require a JWT.
-
 `POST /api/matches/:id/simulate` is admin-only. The Compose `simulator` service already drives the `demo` match.
 
-### With and without LLM API keys
+## Test logins
+
+| Account | How to sign in |
+| --- | --- |
+| Seeded admin | `admin@krikbuzz.live` / `admin123456` |
+| Fan | Create any fan account with `POST /api/auth/signup` or the UI signup form. There is no pre-seeded fan user. |
+
+Fans can watch without signing in. Predictions and chat require a JWT from login or signup.
+
+## With and without LLM API keys
 
 The live match does not depend on an LLM.
 
@@ -87,7 +99,7 @@ The live match does not depend on an LLM.
 - Chat messages that pass the local filter are also checked by a model. A `BLOCK` verdict returns HTTP 422. If every provider fails, the message is allowed.
 - Ask the Match may use a model only to classify unrecognized wording into a fixed intent. The answer text is still produced from match facts. The model is never asked to invent a score.
 
-## Production deployment on Railway
+## Railway single-container deployment
 
 The live URL above is a single Railway service built from the root [`Dockerfile`](Dockerfile). [`railway.toml`](railway.toml) selects that Dockerfile, health-checks `GET /api/health`, and restarts on failure.
 
@@ -228,3 +240,11 @@ npm run dev
 ```
 
 Open [http://localhost:5173](http://localhost:5173).
+
+## AI Usage Log
+
+| Stage | Tools / Models Used | How It Was Used | Human Verification & Fixes |
+| --- | --- | --- | --- |
+| Architecture & planning | Gemini 4 Neon, 6.3 Astra | Designed the FastAPI + WebSocket + Postgres + Redis split, ball sequence model, and PWA offline strategy. | Reviewed against M1–M7 contract and cut unbuilt scope before deploying. |
+| Core implementation | DeepSeek 4.1 | Built backend endpoints, cricket engine, simulator loop, React/Vite frontend, and offline PWA caching. | Tested live locally; found and fixed game-loop UI state mixing and chase RRR bugs. |
+| Audit, fixes & docs | Grok Build (Grok 4.7 medium), local coding agent | Audited against M1–M7, fixed AI moderation fail-open and first-innings score bugs, added Railway single-container Docker config, `README.md`, and `ARCHITECTURE.md`. | Reviewed PRs before merging, verified live Railway deployment in incognito, and ran 50-client WS fanout and reconnect-replay tests. |

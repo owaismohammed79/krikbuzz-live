@@ -150,3 +150,36 @@ The current deploy is one API process, one simulator, one Postgres, and one Redi
 3. **Wicket-spike chat and Ask bursts.** A wicket produces a chat spike and a burst of Ask traffic. Moderation currently runs inline on the request after the local pre-filter. Ask already caches by match, game, `last_seq`, and question, which absorbs repeated identical questions until the next ball. At stadium scale, moderation should move to an async queue so a model timeout cannot occupy request workers, while the local pre-filter stays on the request path.
 
 Ball insertion is already serialized on the match row. That lock is the correct way to assign `seq`. Scale sockets and reads first. The single writer only needs to stay ahead of the 2-second delivery interval. Free-tier LLM quotas will rate-limit long before the score feed does; commentary and Ask already degrade without stopping the match.
+
+## Trade-offs
+
+These are the choices the current code actually makes, and what they cost.
+
+### Embedded simulator on Railway vs a separate Compose container
+
+Local Compose runs `python -m app.simulator` as its own service. That keeps ball writing off the API process, matches the original five-service layout, and lets pytest and `docker compose up` leave `RUN_EMBEDDED_SIMULATOR` at the default `false`.
+
+Railway is one web container. Setting `RUN_EMBEDDED_SIMULATOR=true` starts `run_simulator(manage_resources=False)` inside the FastAPI lifespan so the live `demo` match still advances without a second Railway service. The cost is coupling: a simulator crash or CPU spike shares the same process as HTTP and WebSocket traffic, and a second replica would start a second writer unless the flag stays on only one instance. Compose should keep the flag off so the dedicated simulator is not duplicated.
+
+### Postgres `?since=<seq>` replay vs a Redis Streams / sorted-set buffer
+
+Reconnect replay reads `balls WHERE match_id = :id AND seq > :since ORDER BY seq` from Postgres. That keeps one source of truth, survives Redis restarts, and stays correct for a demo-scale feed. After a mass disconnect, every client can hit the same SQL range and scoreboard rebuild at once, which is the first database limit at 100,000 fans.
+
+A Redis Stream or sorted-set window of recent balls would absorb that herd and leave Postgres for durable writes. That buffer is not implemented. Adding it would introduce a second replay path that must stay consistent with `seq`, plus eviction rules for long matches.
+
+### Multi-provider AI fallback and graceful degradation
+
+Commentary, moderation, and Ask intent rotate through Gemini, Groq, and OpenRouter when those keys are set. A 429 or provider error moves to the next configured provider. If every key is empty or every call fails:
+
+- the live score, WebSocket feed, predictions, and reconnect replay continue;
+- commentary stores the cricket engine's factual sentence;
+- Ask still answers from verified match facts, and unrecognized wording is refused;
+- chat still applies the local abuse filter. If the model check cannot run, a message that passed the local filter is allowed.
+
+The trade-off is availability over strict model review: a provider outage does not stall the match, and it also means LLM moderation is best-effort after the local filter.
+
+### In-memory Redis fallback vs a strict Redis dependency
+
+If Redis is missing or unreachable, one API process falls back to in-memory pub/sub and an in-memory chat rate limiter. Local tests and a single-process demo keep working without Redis.
+
+That fallback is per process. A second API instance would not see the first instance's balls, chat, or rate-limit counts. Multi-instance fan-out therefore depends on Redis Pub/Sub being up. The current Railway demo runs one web process, so the fallback is safe there; a horizontally scaled deploy must treat Redis as required.
