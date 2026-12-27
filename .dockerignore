@@ -1,0 +1,13 @@
+.git
+.gitignore
+**/.venv
+**/venv
+**/node_modules
+**/dist
+**/__pycache__
+**/.pytest_cache
+**/*.pyc
+.env
+*.log
+README.md
+spec.md

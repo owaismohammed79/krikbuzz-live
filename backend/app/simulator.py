@@ -15,9 +15,16 @@ logger = logging.getLogger("krikbuzz.simulator")
 DEMO_MATCH_ID = "demo"
 
 
-async def run_simulator() -> None:
+async def run_simulator(*, manage_resources: bool = True) -> None:
+    """Drive the demo match.
+
+    ``manage_resources=True`` (the CLI default) owns ``init_db()`` and
+    ``close_redis()``. The API lifespan passes ``False`` when the simulator
+    runs in-process so Redis is not closed twice on shutdown.
+    """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    await init_db()
+    if manage_resources:
+        await init_db()
     interval = float(settings.SIMULATOR_INTERVAL_SEC)
     next_deadline = time.monotonic()
     logger.info("Simulator started for match '%s' every %.2fs", DEMO_MATCH_ID, interval)
@@ -51,7 +58,8 @@ async def run_simulator() -> None:
             else:
                 next_deadline = now
     finally:
-        await close_redis()
+        if manage_resources:
+            await close_redis()
 
 
 def main() -> None:

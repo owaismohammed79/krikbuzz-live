@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 from typing import Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from redis.asyncio import Redis
 from sqlalchemy import select
@@ -9,9 +10,50 @@ from sqlalchemy.pool import StaticPool
 
 from app.config import settings
 
+# libpq sslmode values that mean the client should open a TLS session.
+_SSL_REQUESTED_MODES = frozenset({"allow", "prefer", "require", "verify-ca", "verify-full"})
+
 
 class Base(DeclarativeBase):
     pass
+
+
+def normalize_database_url(url: str) -> tuple[str, dict]:
+    """Adapt provider Postgres URLs for SQLAlchemy's asyncpg dialect.
+
+    SQLite URLs used by the test suite are returned unchanged. Railway and
+    similar hosts typically inject ``postgres://`` or ``postgresql://`` plus
+    libpq query params such as ``sslmode`` that asyncpg does not accept.
+    """
+    if url.startswith("sqlite"):
+        return url, {}
+
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url.removeprefix("postgres://")
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url.removeprefix("postgresql://")
+
+    extra: dict = {}
+    parsed = urlparse(url)
+    query_items = parse_qsl(parsed.query, keep_blank_values=True)
+    if not any(key.lower() == "sslmode" for key, _ in query_items):
+        return url, extra
+
+    sslmode_value = ""
+    kept: list[tuple[str, str]] = []
+    for key, value in query_items:
+        lowered = key.lower()
+        if lowered == "sslmode":
+            sslmode_value = value.lower()
+            continue
+        if lowered == "channel_binding":
+            continue
+        kept.append((key, value))
+
+    url = urlunparse(parsed._replace(query=urlencode(kept)))
+    if sslmode_value in _SSL_REQUESTED_MODES:
+        extra["connect_args"] = {"ssl": "require"}
+    return url, extra
 
 
 def _engine_kwargs(url: str) -> dict:
@@ -23,7 +65,15 @@ def _engine_kwargs(url: str) -> dict:
     return kwargs
 
 
-engine = create_async_engine(settings.DATABASE_URL, **_engine_kwargs(settings.DATABASE_URL))
+_database_url, _database_extra = normalize_database_url(settings.DATABASE_URL)
+_engine_options = _engine_kwargs(_database_url)
+if "connect_args" in _database_extra:
+    _engine_options["connect_args"] = {
+        **_engine_options.get("connect_args", {}),
+        **_database_extra["connect_args"],
+    }
+
+engine = create_async_engine(_database_url, **_engine_options)
 AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 _redis: Optional[Redis] = None

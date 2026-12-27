@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     OPENROUTER_API_KEY: str = ""
     SIMULATOR_INTERVAL_SEC: float = 2.0
+    RUN_EMBEDDED_SIMULATOR: bool = False
 
 
 settings = Settings()
