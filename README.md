@@ -1,8 +1,10 @@
 # Krikbuzz Live
 
-Krikbuzz Live is a mobile-first, real-time cricket match centre. A dedicated simulator keeps an always-live `demo` match (India vs Australia, 5 overs) looping, and fans follow the scoreboard, predict each over, chat, and ask grounded questions about the current game.
+**Live app:** [https://krikbuzz-live-production-7b9db532.up.railway.app](https://krikbuzz-live-production-7b9db532.up.railway.app)
 
-This repository is an India AI Open Round 2 submission. The design notes live in [`spec.md`](spec.md). This README describes what the code actually implements.
+Krikbuzz Live is a mobile-first, real-time cricket match centre. A simulator keeps an always-live `demo` match (India vs Australia, 5 overs) looping, and fans follow the scoreboard, predict each over, chat, and ask grounded questions about the current game. Locally that simulator is a Compose service. On Railway it runs inside the API when `RUN_EMBEDDED_SIMULATOR=true`.
+
+This repository is an India AI Open Round 2 submission. The design notes live in [`spec.md`](spec.md). The implemented system is described in [`ARCHITECTURE.md`](ARCHITECTURE.md). This README describes what the code actually implements.
 
 ## Implemented features
 
@@ -10,7 +12,7 @@ This repository is an India AI Open Round 2 submission. The design notes live in
 | --- | --- |
 | **M1 Auth** | Signup and login with Argon2id password hashes and JWTs. Signup always creates a `fan`. An admin user is seeded from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. |
 | **M2 Live feed** | `GET /api/matches`, sequenced ball history, and an admin-only simulate endpoint. The simulator writes a delivery about every 2 seconds and starts the next game as soon as one finishes. |
-| **M3 Realtime** | WebSocket fan-out of balls, commentary, chat, and leaderboard updates. Reconnect with `?since=<seq>` replays missed balls from Postgres. |
+| **M3 Realtime** | WebSocket fan-out of balls, commentary, chat, `chat_clear`, and leaderboard updates. Reconnect with `?since=<seq>` replays missed balls from Postgres. |
 | **M4 Predictions** | Authenticated fans pick `0-5`, `6-10`, or `11+` for the next over. The first delivery of that over locks the pick. Scoring is 10 / 3 / 0. |
 | **M5 Chat** | Authenticated chat, last 50 messages, 5 messages per 10 seconds per user, local abuse filter, optional LLM moderation. Chat is cleared when a game ends. |
 | **M6 AI** | Non-blocking ball commentary and grounded **Ask the Match**. Answers are computed from recorded match facts. |
@@ -62,6 +64,7 @@ Copying `.env.example` to `.env` is optional for a first boot. Compose supplies 
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | `admin@krikbuzz.live` / `admin123456` | Seeded admin |
 | `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` | empty | Optional free-tier LLM keys |
 | `SIMULATOR_INTERVAL_SEC` | `2.0` | Seconds between simulated deliveries |
+| `RUN_EMBEDDED_SIMULATOR` | `false` | When `true`, the API process runs the simulator in-process. Leave this off for Compose and pytest. |
 
 Sign in as the seeded admin with `admin@krikbuzz.live` / `admin123456`, or create a fan account from the UI. There is no pre-seeded fan user. Fans can watch without signing in; predictions and chat require a JWT.
 
@@ -84,9 +87,39 @@ The live match does not depend on an LLM.
 - Chat messages that pass the local filter are also checked by a model. A `BLOCK` verdict returns HTTP 422. If every provider fails, the message is allowed.
 - Ask the Match may use a model only to classify unrecognized wording into a fixed intent. The answer text is still produced from match facts. The model is never asked to invent a score.
 
+## Production deployment on Railway
+
+The live URL above is a single Railway service built from the root [`Dockerfile`](Dockerfile). [`railway.toml`](railway.toml) selects that Dockerfile, health-checks `GET /api/health`, and restarts on failure.
+
+The image builds the Vite PWA, installs the backend, and starts Uvicorn on Railway's `$PORT`. FastAPI serves `/api`, `/ws`, and the static frontend from one origin. Set at least:
+
+| Variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | Railway Postgres URL. The API rewrites `postgres://` and `postgresql://` to `postgresql+asyncpg://` and maps `sslmode` to asyncpg SSL. |
+| `REDIS_URL` | Railway Redis URL for pub/sub, chat rate limiting, and the Ask cache. |
+| `RUN_EMBEDDED_SIMULATOR` | `true` so the single web process also drives the `demo` match. |
+| `JWT_SECRET` | Token signing secret. |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Seeded admin account. |
+| `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` | Optional free-tier LLM keys. |
+| `SIMULATOR_INTERVAL_SEC` | Seconds between simulated deliveries. Default `2.0`. |
+
+Do not set `RUN_EMBEDDED_SIMULATOR=true` in local Compose: that stack already runs a separate `simulator` service.
+
+## Verified Live Checks
+
+These checks were run against [the Railway deployment](https://krikbuzz-live-production-7b9db532.up.railway.app):
+
+- `GET /api/health` returns `{"status":"ok"}`.
+- The PWA shell is served from the same origin: `/`, `/manifest.webmanifest`, and `/sw.js`.
+- The live simulator advances `demo` at about 2 seconds per ball.
+- Fan signup and login succeed and return a JWT.
+- Ask the Match answers grounded questions from the current game and refuses out-of-scope questions instead of inventing facts.
+- Abusive chat is rejected with HTTP 422. A sixth message inside 10 seconds returns HTTP 429.
+- 50/50 simultaneous WebSocket clients received live balls with a 10–22 ms p95 fan-out spread (18–43 ms max across 4 live balls). 10/10 reconnect replay checks passed with zero missed sequences.
+
 ## Architecture
 
-Five Compose services run together: Postgres, Redis, the FastAPI API, the simulator, and the nginx frontend.
+Five Compose services run together: Postgres, Redis, the FastAPI API, the simulator, and the nginx frontend. The Railway deploy uses the same API and data stores in one container, with the built PWA served by FastAPI. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the data model, reconnect replay, AI grounding, offline PWA, and the 100,000-fan scaling notes.
 
 ### Live simulator and looping `demo` match
 
@@ -98,7 +131,7 @@ A finished game (chase completed, overs exhausted, or all out) is marked complet
 
 Clients load the current game with `GET /api/matches/demo/balls?current=true`, then open `WS /ws?matchId=demo&since=<last_seq>`.
 
-The API subscribes to Redis **before** reading Postgres, replays balls with `seq` greater than `since`, then drains anything that arrived during that replay. Duplicate `seq` values are dropped. If a gap appears, the missing range is read back from Postgres. Commentary, chat, and leaderboard frames do not advance `last_seq`. A slow socket is disconnected instead of stalling everyone else.
+The API subscribes to Redis **before** reading Postgres, replays balls with `seq` greater than `since`, then drains anything that arrived during that replay. Duplicate `seq` values are dropped. If a gap appears, the missing range is read back from Postgres. Commentary, chat, `chat_clear`, and leaderboard frames do not advance `last_seq`. A slow socket is disconnected instead of stalling everyone else.
 
 Redis pub/sub is what lets a second API instance see balls written by the simulator or by another API process. Postgres remains the source of truth.
 
@@ -112,10 +145,11 @@ Commentary is scheduled after the ball is already on the wire, with a small conc
 
 This Compose file runs one API process, one simulator, one Postgres, and one Redis. That is enough for local review. At 100,000 concurrent fans the first limits are connection and broadcast cost, not the cricket rules:
 
-1. **WebSocket count and chat fan-out.** Every chat line is published once and then written to every subscriber of that match. Unsharded chat is O(fans × messages). Split chat into smaller rooms, put TLS/WebSocket termination on a gateway, and run several API replicas behind it. Redis pub/sub is already the cross-instance bus.
-2. **Reconnect storms against Postgres.** `?since=<seq>` replay reads ball rows. After a mass disconnect, cache the recent ball window and keep replay queries on `(match_id, seq)`.
-3. **Single simulator and single Postgres writer.** Ball insertion is serialized on the match row, which is the correct lock for `seq`. Scale reads and sockets first; the writer only needs to stay ahead of the 2-second delivery interval.
-4. **LLM quotas.** Free-tier keys will rate-limit long before the match feed does. Commentary and Ask already degrade without blocking the live score.
+1. **WebSocket file descriptors and the asyncio fan-out loop.** Each connected fan holds a socket on one process. Every chat line is published once and then written to every subscriber of that match, so unsharded chat is O(fans × messages). Redis Pub/Sub and serialize-once broadcast already exist. The next step is several API replicas behind a TLS/WebSocket gateway, with chat split into smaller rooms.
+2. **Reconnect storms against Postgres.** `?since=<seq>` replay reads ball rows and rebuilds scoreboard prefixes. After a mass disconnect, that can exhaust the database pool. A later design would add a Redis Stream or sorted-set replay buffer, client reconnect jitter, and PgBouncer. Those pieces are not implemented here.
+3. **Wicket-spike chat and Ask bursts.** Moderation currently runs on the request after the local pre-filter. Ask already caches answers per match, game, `last_seq`, and question. At stadium scale, moderation should move to an async queue so a model timeout cannot occupy request workers.
+
+Ball insertion is serialized on the match row, which is the correct lock for `seq`. Scale sockets and reads first; the writer only needs to stay ahead of the 2-second delivery interval. Free-tier LLM quotas will rate-limit long before the match feed does.
 
 ## API contract
 
